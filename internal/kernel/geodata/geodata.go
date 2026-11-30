@@ -83,11 +83,13 @@ func atomicDownload(dst, url string) error {
 		return fmt.Errorf("unexpected HTTP status from %s: %s", url, resp.Status)
 	}
 
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
+	// 多节点首次并发下载同一 URL 时不能用固定 .tmp 名，否则并发创建/写入/重命名
+	// 会互相覆盖导致目标文件截断。用唯一临时文件再原子重命名。
+	f, err := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".tmp-*")
 	if err != nil {
 		return fmt.Errorf("create temp file: %w", err)
 	}
+	tmp := f.Name()
 	defer os.Remove(tmp)
 
 	if _, err := io.Copy(f, resp.Body); err != nil {

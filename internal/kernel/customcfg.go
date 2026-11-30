@@ -14,14 +14,16 @@ import (
 // customConfigCache caches parsed custom config to avoid repeated file I/O + parsing.
 var customConfigCache struct {
 	sync.Mutex
-	path string
-	size int64
-	data map[string]any
+	path  string
+	size  int64
+	mtime int64
+	data  map[string]any
 }
 
 // LoadCustomConfig reads a custom config file (JSON or YAML) and returns it
 // as a generic map. Returns nil if path is empty or file does not exist.
-// Results are cached: re-parsing only occurs when the file's size changes.
+// Results are cached: re-parsing only occurs when the file's size or mtime changes
+// (size alone misses same-size edits and would serve stale config indefinitely).
 func LoadCustomConfig(path string) (map[string]any, error) {
 	if path == "" {
 		return nil, nil
@@ -38,7 +40,7 @@ func LoadCustomConfig(path string) (map[string]any, error) {
 	}
 
 	customConfigCache.Lock()
-	if path == customConfigCache.path && info.Size() == customConfigCache.size && customConfigCache.data != nil {
+	if path == customConfigCache.path && info.Size() == customConfigCache.size && info.ModTime().UnixNano() == customConfigCache.mtime && customConfigCache.data != nil {
 		result := customConfigCache.data
 		customConfigCache.Unlock()
 		return result, nil
@@ -71,6 +73,7 @@ func LoadCustomConfig(path string) (map[string]any, error) {
 	customConfigCache.Lock()
 	customConfigCache.path = path
 	customConfigCache.size = info.Size()
+	customConfigCache.mtime = info.ModTime().UnixNano()
 	customConfigCache.data = result
 	customConfigCache.Unlock()
 
