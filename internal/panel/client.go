@@ -28,7 +28,7 @@ var ErrEndpointUnsupported = errors.New("panel endpoint unsupported")
 
 // maxResponseBody bounds how much of a panel response we are willing to read.
 // User lists can be large, but a broken panel must not be able to OOM the node.
-const maxResponseBody = 512 << 20
+const maxResponseBody = 128 << 20
 
 // StatusError describes a non-2xx panel response.
 type StatusError struct {
@@ -383,7 +383,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	// Primary auth channel: Bearer header keeps the token out of URLs. The
-	// query/body token is retained as a fallback for panels that only read it.
+	// body token stays for panels that read it from JSON; GET requests do not
+	// put the token in the query string (it would land in access logs).
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -414,9 +415,10 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 	}
 }
 
+// authQuery only carries routing ids; the credential goes in the Authorization
+// header so it never appears in proxy/access logs.
 func (c *Client) authQuery() url.Values {
 	q := url.Values{}
-	q.Set("token", c.token)
 	q.Set("machine_id", strconv.Itoa(c.machineID))
 	if c.nodeID > 0 {
 		q.Set("node_id", strconv.Itoa(c.nodeID))

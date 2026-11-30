@@ -245,10 +245,12 @@ func (w *WSClient) notifyStatus(connected bool) {
 }
 
 // parseAuthSuccess converts an auth.success message into AuthInfo.
-func parseAuthSuccess(msg wsMessage) AuthInfo {
+func parseAuthSuccess(msg wsMessage) (AuthInfo, error) {
 	var p authSuccessPayload
 	if len(msg.Data) > 0 {
-		_ = json.Unmarshal(msg.Data, &p)
+		if err := json.Unmarshal(msg.Data, &p); err != nil {
+			return AuthInfo{}, fmt.Errorf("invalid auth.success payload: %w", err)
+		}
 	}
 	nodes := p.Nodes
 	if len(nodes) == 0 && len(p.NodeIDs) > 0 {
@@ -262,7 +264,7 @@ func parseAuthSuccess(msg wsMessage) AuthInfo {
 		Nodes:        nodes,
 		PushInterval: p.BaseConfig.PushInterval,
 		PullInterval: p.BaseConfig.PullInterval,
-	}
+	}, nil
 }
 
 func (w *WSClient) emitAuth(msg wsMessage) {
@@ -270,7 +272,14 @@ func (w *WSClient) emitAuth(msg wsMessage) {
 		return
 	}
 	defer recoverPanic("auth callback")
-	w.onAuth(parseAuthSuccess(msg))
+	auth, err := parseAuthSuccess(msg)
+	if err != nil {
+		// 畸形 auth.success 会得到空 Nodes；onWSAuth 会把空列表当作显式移除，
+		// 一条坏消息即可停掉本机全部内核，因此必须在此丢弃。
+		nlog.Core().Warn("ws: invalid auth.success payload ignored", "error", err)
+		return
+	}
+	w.onAuth(auth)
 }
 
 // Run connects and reconnects until ctx is cancelled.
@@ -342,14 +351,11 @@ func (w *WSClient) connect(ctx context.Context) error {
 		return fmt.Errorf("parse ws url: %w", err)
 	}
 	q := u.Query()
-	// Query token is kept only as a fallback for panels that predate
-	// Authorization-header auth; the Bearer header below is the primary
-	// channel. machine_id routing is not secret.
-	q.Set("token", w.token)
+	// 凭据只走 Authorization: Bearer 头；machine_id 仅用于路由，不是秘密。
+	// URL 不再携带 token，避免落入代理/面板访问日志。
 	q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
 	u.RawQuery = q.Encode()
 
-	// Never log the full URL: RawQuery carries the fallback token.
 	nlog.Core().Debug("ws connecting", "host", u.Host, "path", u.Path)
 
 	dialer := websocket.Dialer{
@@ -459,7 +465,8 @@ func (w *WSClient) connect(ctx context.Context) error {
 			}
 			// Any inbound traffic proves the connection is alive.
 			_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
-			nlog.Core().Debug("ws recv", "event", msg.Event, "data", string(msg.Data))
+			// 即使 Debug 被过滤，string(msg.Data) 也会为最大 10MB 的消息分配内存。
+			nlog.Core().Debug("ws recv", "event", msg.Event, "bytes", len(msg.Data))
 			if !w.dispatch(msg) {
 				// Handler panicked: drop this connection so state is rebuilt
 				// from a fresh full-sync on reconnect.
@@ -482,10 +489,17 @@ func (w *WSClient) connect(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			// 读循环可能阻塞在 ReadJSON（读超时为 3×55s），先强制读 deadline
+			// 让它退出，再等待 done，否则关机最长会卡 165 秒并泄漏 goroutine。
+			_ = conn.SetReadDeadline(time.Now())
 			conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			conn.WriteMessage(websocket.CloseMessage,
+			_ = conn.WriteMessage(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
-			<-done
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				nlog.Core().Warn("ws read loop did not exit within 5s after cancel")
+			}
 			return nil
 
 		case err := <-errCh:
@@ -673,6 +687,12 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		var p syncNodesPayload
 		if err := decodeData(msg.Data, &p); err != nil {
 			nlog.Core().Warn("ws: cannot decode nodes payload", "error", err)
+			return
+		}
+		// null/缺失 nodes 不是显式空列表，不能当作"移除全部节点"处理；
+		// 只有显式的 [] 才允许立即停掉本机内核。
+		if p.Nodes == nil {
+			nlog.Core().Warn("ws: sync.nodes with null/missing nodes ignored")
 			return
 		}
 		event.Nodes = p.Nodes

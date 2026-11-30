@@ -14,16 +14,20 @@ import (
 )
 
 // fakeWSServer simulates a minimal Workerman-style WS server for testing.
-// It authenticates via token/machine_id query params, sends auth.success, then
-// delivers the provided events and handles pongs until the client disconnects.
+// It authenticates via the Authorization: Bearer header (legacy query token
+// still accepted), sends auth.success, then delivers events until disconnect.
 func fakeWSServer(t *testing.T, events []wsMessage) *httptest.Server {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Validate query params
+		// Token comes from the Bearer header; legacy query token remains valid.
 		q := r.URL.Query()
-		if q.Get("token") == "" || q.Get("machine_id") == "" {
+		token := q.Get("token")
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			token = strings.TrimPrefix(auth, "Bearer ")
+		}
+		if token == "" || q.Get("machine_id") == "" {
 			http.Error(w, "missing auth params", http.StatusUnauthorized)
 			return
 		}
@@ -90,7 +94,10 @@ func TestParseAuthSuccess(t *testing.T) {
 			"push_interval": 45,
 		},
 	})
-	info := parseAuthSuccess(wsMessage{Event: "auth.success", Data: data})
+	info, err := parseAuthSuccess(wsMessage{Event: "auth.success", Data: data})
+	if err != nil {
+		t.Fatalf("parseAuthSuccess: %v", err)
+	}
 	if info.MachineID != 3 {
 		t.Errorf("MachineID = %d, want 3", info.MachineID)
 	}
@@ -106,9 +113,18 @@ func TestParseAuthSuccess(t *testing.T) {
 		"machine_id": 3,
 		"node_ids":   []int{9},
 	})
-	info = parseAuthSuccess(wsMessage{Event: "auth.success", Data: legacy})
+	info, err = parseAuthSuccess(wsMessage{Event: "auth.success", Data: legacy})
+	if err != nil {
+		t.Fatalf("parseAuthSuccess legacy: %v", err)
+	}
 	if len(info.Nodes) != 1 || info.Nodes[0].ID != 9 {
 		t.Errorf("legacy Nodes = %+v, want [{ID:9}]", info.Nodes)
+	}
+}
+
+func TestParseAuthSuccessRejectsMalformed(t *testing.T) {
+	if _, err := parseAuthSuccess(wsMessage{Event: "auth.success", Data: []byte("{not json")}); err == nil {
+		t.Fatal("malformed auth.success payload must be rejected to avoid stopping all nodes")
 	}
 }
 
