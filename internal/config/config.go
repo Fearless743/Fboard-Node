@@ -803,6 +803,26 @@ func (c *Config) validate() error {
 	if c.Node.PullInterval < 0 {
 		return fmt.Errorf("node.pull_interval must not be negative")
 	}
+	// 这些间隔会直接传给 time.NewTicker / rand.Int63n，负值或反向区间会在
+	// goroutine 中 panic 并击垮进程，必须在配置加载阶段拒绝。
+	if c.Node.TrackInterval < 0 {
+		return fmt.Errorf("node.track_interval must not be negative")
+	}
+	if c.Node.DeviceReportInterval < 0 {
+		return fmt.Errorf("node.device_report_interval must not be negative")
+	}
+	if c.WS.StatusInterval < 0 {
+		return fmt.Errorf("ws.status_interval must not be negative")
+	}
+	if c.WS.BackoffInitial < 0 {
+		return fmt.Errorf("ws.backoff_initial must not be negative")
+	}
+	if c.WS.BackoffMax < 0 {
+		return fmt.Errorf("ws.backoff_max must not be negative")
+	}
+	if c.WS.BackoffMax > 0 && c.WS.BackoffInitial > 0 && c.WS.BackoffMax < c.WS.BackoffInitial {
+		return fmt.Errorf("ws.backoff_max must be >= ws.backoff_initial")
+	}
 	return nil
 }
 
