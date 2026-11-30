@@ -2,21 +2,31 @@ package reality
 
 import (
 	"context"
+	"crypto/ecdh"
+	"crypto/mldsa"
 	"encoding/binary"
 	"io"
 	"net"
 	"os"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
-	"github.com/xtls/reality"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/errors"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet"
+	"github.com/xtls/reality"
 	"golang.org/x/crypto/cryptobyte"
 )
 
 func (c *Config) GetREALITYConfig() *reality.Config {
 	var dialer net.Dialer
+	// xtls/reality 2026-11 expects typed keys; older versions took raw bytes.
+	var privateKey *ecdh.PrivateKey
+	if len(c.PrivateKey) > 0 {
+		var err error
+		privateKey, err = ecdh.X25519().NewPrivateKey(c.PrivateKey)
+		if err != nil {
+			errors.LogWarningInner(context.Background(), err, "REALITY: invalid privateKey")
+		}
+	}
 	config := &reality.Config{
 		DialContext: dialer.DialContext,
 
@@ -25,7 +35,7 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 		Dest: c.Dest,
 		Xver: byte(c.Xver),
 
-		PrivateKey:   c.PrivateKey,
+		PrivateKey:   privateKey,
 		MinClientVer: c.MinClientVer,
 		MaxClientVer: c.MaxClientVer,
 		MaxTimeDiff:  time.Duration(c.MaxTimeDiff) * time.Millisecond,
@@ -35,9 +45,13 @@ func (c *Config) GetREALITYConfig() *reality.Config {
 
 		KeyLogWriter: KeyLogWriterFromConfig(c),
 	}
-	if c.Mldsa65Seed != nil {
-		_, key := mldsa65.NewKeyFromSeed((*[32]byte)(c.Mldsa65Seed))
-		config.Mldsa65Key = key.Bytes()
+	if len(c.Mldsa65Seed) > 0 {
+		key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), c.Mldsa65Seed)
+		if err != nil {
+			errors.LogWarningInner(context.Background(), err, "REALITY: invalid mldsa65Seed")
+		} else {
+			config.Mldsa65Key = key
+		}
 	}
 	if c.LimitFallbackUpload != nil {
 		config.LimitFallbackUpload.AfterBytes = c.LimitFallbackUpload.AfterBytes
