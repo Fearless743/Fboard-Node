@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -68,6 +69,25 @@ type NodeReport struct {
 	Metrics  map[string]interface{}
 }
 
+// transportCache shares one HTTP transport per panel URL. Multi-instance
+// deployments often point several instances at the same panel; without this,
+// each instance builds its own transport and idle-pool (and keeps the sockets
+// alive for 90s), which is pure duplication.
+var transportCache sync.Map // map[string]*http.Transport
+
+func transportFor(baseURL string) *http.Transport {
+	if t, ok := transportCache.Load(baseURL); ok {
+		return t.(*http.Transport)
+	}
+	t := &http.Transport{
+		MaxIdleConns:        20,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     90 * time.Second,
+	}
+	actual, _ := transportCache.LoadOrStore(baseURL, t)
+	return actual.(*http.Transport)
+}
+
 // Client communicates with the Fboard panel REST API using machine
 // authentication (token + machine_id, and node_id for per-node calls).
 type Client struct {
@@ -99,18 +119,15 @@ type Client struct {
 // NewClient creates a machine-scoped panel API client. Call ForNode to create
 // a per-node client that shares the HTTP transport and connection pool.
 func NewClient(cfg config.PanelConfig) *Client {
+	baseURL := strings.TrimRight(cfg.URL, "/")
 	return &Client{
-		baseURL:   strings.TrimRight(cfg.URL, "/"),
+		baseURL:   baseURL,
 		token:     cfg.Token,
 		nodeID:    cfg.NodeID,
 		machineID: cfg.MachineID,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        20,
-				MaxIdleConnsPerHost: 20,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   30 * time.Second,
+			Transport: transportFor(baseURL),
 		},
 	}
 }

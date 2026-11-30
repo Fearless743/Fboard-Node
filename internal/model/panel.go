@@ -184,12 +184,15 @@ func sudokuConfigFromPanel(sc *panel.SudokuConfig) *SudokuConfig {
 }
 
 func UserSpecsFromPanel(users []panel.User) []UserSpec {
-	if users == nil {
+	if len(users) == 0 {
 		return nil
 	}
-	out := make([]UserSpec, 0, len(users))
-	for _, user := range users {
-		out = append(out, UserSpec{ID: user.ID, UUID: user.UUID, SpeedLimit: user.SpeedLimit, DeviceLimit: user.DeviceLimit})
+	// One allocation, indexed writes: no append growth checks and no spare
+	// capacity retained when large user lists are polled every few seconds.
+	out := make([]UserSpec, len(users))
+	for i := range users {
+		u := &users[i]
+		out[i] = UserSpec{ID: u.ID, UUID: u.UUID, SpeedLimit: u.SpeedLimit, DeviceLimit: u.DeviceLimit}
 	}
 	return out
 }
