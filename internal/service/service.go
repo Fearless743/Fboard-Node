@@ -45,6 +45,13 @@ type pollResult struct {
 	err      error
 }
 
+// kernelControlRequest carries a remote kernel op from the orchestrator
+// goroutine onto the Service.Run loop, where all mutable kernel state lives.
+type kernelControlRequest struct {
+	action string
+	result chan error
+}
+
 type Service struct {
 	cfg          *config.Config
 	source       controlplane.Source
@@ -116,6 +123,14 @@ type Service struct {
 
 	// metricsMu: lastUsers, lastConfig, wsClient (buildMetrics vs main loop).
 	metricsMu sync.RWMutex
+
+	// controlCh serializes remote kernel ops onto the Run loop. ControlKernel is
+	// invoked from the orchestrator goroutine; touching portClaim/appliedState/
+	// nodeLog there would race with the main loop. Tests that construct a Service
+	// without a Run loop leave controlCh nil and execute ops inline instead.
+	controlCh       chan kernelControlRequest
+	controlDone     chan struct{}
+	controlDoneOnce sync.Once
 }
 
 // NewWithControlPlane creates a Service with an externally-provided
@@ -212,6 +227,8 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 		wsEvents:        make(chan controlplane.Event, 16),
 		wsStatusCh:      make(chan controlplane.StatusChange, 4),
 		pollCh:          make(chan pollResult, 1),
+		controlCh:       make(chan kernelControlRequest, 4),
+		controlDone:     make(chan struct{}),
 		pendingRemovals: make(map[int]int),
 	}
 	// Default: kernel should run whenever config + users allow it.
@@ -220,6 +237,9 @@ func newService(cfg *config.Config, cp controlplane.ControlPlane) *Service {
 }
 
 func (s *Service) Run(ctx context.Context) error {
+	// 无论正常退出还是初始化失败，都唤醒正在等待回执的远程 ops，避免调用方永久阻塞。
+	defer func() { s.controlDoneOnce.Do(func() { close(s.controlDone) }) }()
+
 	// Start cert manager (handles auto-TLS or manual cert verification)
 	if err := s.cert.Start(ctx); err != nil {
 		return fmt.Errorf("cert manager: %w", err)
@@ -306,6 +326,11 @@ func (s *Service) Run(ctx context.Context) error {
 
 		case event := <-s.wsEvents:
 			s.handleWSEvent(ctx, event)
+
+		case req := <-s.controlCh:
+			// 远程 ops 在此串行执行，与主循环共享的 portClaim/appliedState/nodeLog
+			// 不再被并发写入。req.result 容量为 1，回执写入不会阻塞。
+			req.result <- s.controlKernel(req.action)
 		}
 	}
 }
@@ -904,7 +929,7 @@ func (s *Service) handleWSEvent(ctx context.Context, event controlplane.Event) {
 	case controlplane.EventSyncRestart:
 		// Legacy event: map to kernel restart (process restart is reserved for upgrade).
 		s.log().Info("remote kernel restart requested (legacy sync.restart)")
-		if err := s.ControlKernel("restart"); err != nil {
+		if err := s.controlKernel("restart"); err != nil {
 			s.log().Error("remote kernel restart failed", "error", err)
 			if s.wsClient != nil {
 				s.wsClient.SendOpAck("kernel.restart", "failed", err.Error())
@@ -985,7 +1010,8 @@ func (s *Service) startKernel(nc *model.NodeSpec, users []model.UserSpec) bool {
 	}
 	s.speedTracker.SetLogCallback(func(msg string) {
 		fullMsg := fmt.Sprintf("speedtracker: %s active_limiters=%d", msg, s.speedTracker.LimitedUserCount())
-		s.nodeLog.Info(fullMsg)
+		// 动态取当前 logger：配置更新会重建 s.nodeLog，回调不能捕获首次启动时的旧实例。
+		s.log().Info(fullMsg)
 	})
 	s.nodeLog.Info(fmt.Sprintf("started, %d users", len(users)))
 	return true
@@ -1042,13 +1068,34 @@ func (s *Service) ensureRunning() bool {
 	return false
 }
 
-// ControlKernel performs remote kernel lifecycle ops for this node service.
+// ControlKernel submits a remote kernel op to the Run loop and waits for the result.
+func (s *Service) ControlKernel(action string) error {
+	if s.controlCh == nil {
+		// 无 Run 循环（单测/未启动实例）：直接执行，保持旧行为。
+		return s.controlKernel(action)
+	}
+	req := kernelControlRequest{action: action, result: make(chan error, 1)}
+	select {
+	case s.controlCh <- req:
+	case <-s.controlDone:
+		return fmt.Errorf("service is stopped")
+	}
+	select {
+	case err := <-req.result:
+		return err
+	case <-s.controlDone:
+		return fmt.Errorf("service stopped while handling control request")
+	}
+}
+
+// controlKernel performs remote kernel lifecycle ops for this node service.
+// 必须在 Run 循环内执行（单测无循环时直接调用），避免与主循环并发写共享状态。
 //
 //	stop:    mark undesired + Stop kernel (survives user/config sync)
 //	start:   mark desired + Start with lastConfig/lastUsers
 //	reload:  Reload (requires desired + known config/users); fails if stopped by ops
 //	restart: mark desired + force Start (rebuild even if hash unchanged)
-func (s *Service) ControlKernel(action string) error {
+func (s *Service) controlKernel(action string) error {
 	action = strings.ToLower(strings.TrimSpace(action))
 	switch action {
 	case "stop":
@@ -1235,7 +1282,10 @@ func (s *Service) applyUserDelta(ctx context.Context, action string, deltaUsers 
 		}
 		for _, delta := range deltaUsers {
 			if old, ok := oldByID[delta.ID]; ok && old.UUID != delta.UUID {
-				s.kernel.RemoveUsers([]model.UserSpec{old})
+				// UUID 变更时旧凭证若未移除会继续可用，失败必须可见以便重试/告警。
+				if _, err := s.kernel.RemoveUsers([]model.UserSpec{old}); err != nil {
+					s.log().Warn(fmt.Sprintf("RemoveUsers for UUID change failed: %v", err))
+				}
 			}
 		}
 
@@ -1471,7 +1521,9 @@ func (s *Service) pushReportSync(ctx context.Context) {
 	online := s.tracker.CurrentOnline()
 
 	reportID := s.currentReportID()
-	syncCtx, cancel := context.WithTimeout(ctx, finalReportTimeout)
+	// 调用方处于 ctx.Done() 分支，ctx 已取消；若直接派生，最终报告必然立即失败。
+	// WithoutCancel 保留 ctx 上的值但不继承取消信号，让关机前最后一次上报有机会完成。
+	syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalReportTimeout)
 	defer cancel()
 
 	done := make(chan error, 1)

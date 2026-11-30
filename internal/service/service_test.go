@@ -295,6 +295,41 @@ func TestValidateNodeRuntimeRejectsRealityWithoutServerNameOrDest(t *testing.T) 
 	}
 }
 
+func TestControlKernelSerializesViaRunLoop(t *testing.T) {
+	k := &fakeKernel{running: true}
+	s := newTestService(k)
+	s.lastConfig = &model.NodeSpec{Protocol: "vless"}
+	s.updateUserState([]model.UserSpec{{ID: 1, UUID: "u1"}})
+	s.controlCh = make(chan kernelControlRequest, 4)
+	s.controlDone = make(chan struct{})
+
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		for {
+			select {
+			case req := <-s.controlCh:
+				req.result <- s.controlKernel(req.action)
+			case <-s.controlDone:
+				return
+			}
+		}
+	}()
+
+	if err := s.ControlKernel("stop"); err != nil {
+		t.Fatalf("stop via channel: %v", err)
+	}
+	if k.IsRunning() {
+		t.Fatal("expected kernel stopped")
+	}
+
+	close(s.controlDone)
+	<-loopDone
+	if err := s.ControlKernel("start"); err == nil {
+		t.Fatal("expected error once service is stopped")
+	}
+}
+
 func TestControlKernelStopPreventsAutoStart(t *testing.T) {
 	k := &fakeKernel{running: true}
 	s := newTestService(k)
