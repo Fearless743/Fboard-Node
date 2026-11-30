@@ -265,13 +265,20 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	x.mu.Unlock()
 
 	// No active connections means no stats counter can advance. Skip the
-	// O(users) aggregate walk entirely. Counters are left untouched (no
-	// Set(0)), so any deferred delta is picked up in full on the next poll
-	// that has connections — nothing is lost, just reported one tick later.
+	// expensive counter reads (GetCounter/Set(0)) but still return a snapshot
+	// of cumulative traffic: tracker.Process uses it to keep lastSeen intact.
+	// Returning nil here would make its periodic purge drop every user and
+	// cause a one-time duplicate of all historical traffic on reconnect.
 	if ld != nil {
 		aliveIPs, connCount = ld.GetConnectionState()
 		if connCount == 0 {
-			return nil, aliveIPs, 0, nil
+			x.mu.Lock()
+			traffic = make(map[int][2]int64, len(x.cumTraffic))
+			for uid, cum := range x.cumTraffic {
+				traffic[uid] = cum
+			}
+			x.mu.Unlock()
+			return traffic, aliveIPs, 0, nil
 		}
 	}
 
