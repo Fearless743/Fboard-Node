@@ -42,8 +42,8 @@ require (
 	github.com/pion/stun/v3 v3.1.2
 	github.com/pires/go-proxyproto v0.15.0
 	github.com/refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b
-	github.com/sagernet/sing v0.9.7-0.20261124080605-951be67f90df
-	github.com/sagernet/sing-shadowsocks v0.2.8
+	github.com/sagernet/sing v0.9.7-0.20261130041537-fdbcdfd4788f
+	github.com/sagernet/sing-shadowsocks v0.2.9
 	github.com/sagernet/sing-snell v0.0.0-20261124143757-d735f971a06c
 	github.com/shirou/gopsutil/v4 v4.26.2
 	github.com/vishvananda/netlink v1.3.1
