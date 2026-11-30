@@ -31,8 +31,6 @@ const (
 	WSEventSyncUpgrade   = "sync.upgrade"   // panel → node: upgrade binary
 	WSEventSyncRestart   = "sync.restart"   // panel → node: legacy; mapped to kernel restart
 	WSEventSyncKernel    = "sync.kernel"    // panel → machine: kernel stop/start/reload/restart
-	WSEventSyncLogs      = "sync.logs"      // panel → machine: request recent logs
-	WSEventReportLogs    = "report.logs"    // machine → panel: reply with recent logs
 	WSEventNodeStatus    = "node.status"    // node → panel: traffic + alive + online + status + metrics
 	WSEventMachineStatus = "machine.status" // machine → panel: load + version + kernel aggregate
 )
@@ -54,10 +52,6 @@ type WSEvent struct {
 
 	// Remote upgrade fields (for sync.upgrade)
 	UpgradeChecksum string // optional sha256 of the release archive
-
-	// Log pull request (for sync.logs)
-	LogLimit int
-	LogReqID string
 }
 
 // WSStatusChange notifies the service when WS connectivity changes.
@@ -125,18 +119,6 @@ type syncKernelPayload struct {
 // syncNodesPayload carries the updated node list for a machine.
 type syncNodesPayload struct {
 	Nodes []MachineNode `json:"nodes"`
-}
-
-// syncLogsPayload is a panel request for recent process logs.
-type syncLogsPayload struct {
-	Limit int    `json:"limit,omitempty"`
-	ReqID string `json:"req_id,omitempty"`
-}
-
-// reportLogsPayload is the machine reply carrying recent plain log lines.
-type reportLogsPayload struct {
-	Lines []string `json:"lines"`
-	ReqID string   `json:"req_id,omitempty"`
 }
 
 // WSClientConfig holds WebSocket client tuning options.
@@ -601,9 +583,6 @@ func (w *WSClient) handleMessage(msg wsMessage) {
 	case WSEventSyncKernel:
 		w.handleDataEvent(msg)
 
-	case WSEventSyncLogs:
-		w.handleDataEvent(msg)
-
 	default:
 		nlog.Core().Debug("ws unknown event", "event", msg.Event)
 	}
@@ -731,17 +710,6 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 		}
 		event.DeltaAction = p.Action
 
-	case WSEventSyncLogs:
-		nlog.Core().Debug("ws sync logs event received")
-		var p syncLogsPayload
-		if len(msg.Data) > 0 {
-			if err := decodeData(msg.Data, &p); err != nil {
-				nlog.Core().Warn("ws: cannot decode logs payload", "error", err)
-				return
-			}
-		}
-		event.LogLimit = p.Limit
-		event.LogReqID = p.ReqID
 	}
 
 	w.onEvent(event)
@@ -870,28 +838,6 @@ func (w *WSClient) SendRaw(event string, data json.RawMessage) {
 	case w.writeCh <- msg:
 	default:
 		nlog.Core().Warn("ws write channel full, skipping raw message", "event", event)
-	}
-}
-
-// SendReportLogs replies to a sync.logs request with recent plain log lines.
-func (w *WSClient) SendReportLogs(lines []string, reqID string) {
-	if !w.connected.Load() {
-		return
-	}
-	payload := reportLogsPayload{Lines: lines, ReqID: reqID}
-	data, err := json.Marshal(payload)
-	if err != nil {
-		return
-	}
-	msg := wsMessage{
-		Event:     WSEventReportLogs,
-		Data:      data,
-		Timestamp: time.Now().Unix(),
-	}
-	select {
-	case w.writeCh <- msg:
-	default:
-		nlog.Core().Warn("ws write channel full, skipping log report")
 	}
 }
 

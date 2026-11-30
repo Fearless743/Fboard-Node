@@ -4,8 +4,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"net"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -106,45 +104,6 @@ const shutdownTimeout = 4 * time.Second
 // one instance is logged and retried with backoff without cancelling the
 // siblings. Only local config errors and process signals stop the process.
 func runWithReload(initialRoot *config.RootConfig, configPath string) {
-	var healthSrv *http.Server
-	var healthPort int
-	startHealth := func(port int) {
-		if port <= 0 {
-			return
-		}
-		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
-		if err != nil {
-			nlog.Core().Error("failed to start health check listener", "port", port, "error", err)
-			os.Exit(1)
-		}
-		mux := http.NewServeMux()
-		mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			w.Write([]byte(`{"status":"ok"}`))
-		})
-		healthSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-		healthPort = port
-		go func() {
-			nlog.Core().Debug(fmt.Sprintf("health check listening on :%d", port))
-			if err := healthSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-				nlog.Core().Warn("health check server stopped", "error", err)
-			}
-		}()
-	}
-
-	initialInstances, err := initialRoot.NormalizeInstances()
-	if err != nil {
-		nlog.Core().Error("failed to normalize initial config", "error", err)
-		os.Exit(1)
-	}
-	startHealth(initialInstances[0].GetHealthPort())
-	defer func() {
-		if healthSrv != nil {
-			healthSrv.Close()
-		}
-	}()
-
 	for root := initialRoot; ; {
 		ctx, cancel := context.WithCancel(context.Background())
 
@@ -189,14 +148,6 @@ func runWithReload(initialRoot *config.RootConfig, configPath string) {
 		if err := config.ValidateStartupLayout(instances); err != nil {
 			nlog.Core().Error("startup layout validation failed", "error", err)
 			os.Exit(1)
-		}
-
-		if instances[0].GetHealthPort() != healthPort {
-			if healthSrv != nil {
-				healthSrv.Close()
-				healthSrv = nil
-			}
-			startHealth(instances[0].GetHealthPort())
 		}
 
 		doneCh := make(chan struct{})

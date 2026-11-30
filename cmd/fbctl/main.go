@@ -342,7 +342,6 @@ type instanceRow struct {
 	Panel   string `json:"panel"`
 	Target  string `json:"target"`
 	Service string `json:"service"`
-	Health  string `json:"health"`
 }
 
 type fileRootConfig struct {
@@ -356,16 +355,15 @@ type fileRootConfig struct {
 }
 
 type fileInstance struct {
-	ID         string             `yaml:"id,omitempty"`
-	Panel      filePanelConfig    `yaml:"panel"`
-	Node       *fileNodeConfig    `yaml:"node,omitempty"`
-	Kernel     fileKernelConfig   `yaml:"kernel"`
-	Log        fileLogConfig      `yaml:"log"`
-	Runtime    *fileRuntimeConfig `yaml:"runtime,omitempty"`
-	HealthPort *int               `yaml:"health_port,omitempty"`
-	Machine    *fileMachineConfig `yaml:"machine,omitempty"`
-	Cert       *config.CertConfig `yaml:"cert,omitempty"`
-	WS         *config.WSConfig   `yaml:"ws,omitempty"`
+	ID      string             `yaml:"id,omitempty"`
+	Panel   filePanelConfig    `yaml:"panel"`
+	Node    *fileNodeConfig    `yaml:"node,omitempty"`
+	Kernel  fileKernelConfig   `yaml:"kernel"`
+	Log     fileLogConfig      `yaml:"log"`
+	Runtime *fileRuntimeConfig `yaml:"runtime,omitempty"`
+	Machine *fileMachineConfig `yaml:"machine,omitempty"`
+	Cert    *config.CertConfig `yaml:"cert,omitempty"`
+	WS      *config.WSConfig   `yaml:"ws,omitempty"`
 }
 
 type filePanelConfig struct {
@@ -404,11 +402,10 @@ type fileRuntimeConfig struct {
 }
 
 type instanceSummary struct {
-	ID         string `json:"id"`
-	PanelURL   string `json:"panel_url"`
-	Mode       string `json:"mode"`
-	MachineID  *int   `json:"machine_id"`
-	HealthPort int    `json:"health_port"`
+	ID        string `json:"id"`
+	PanelURL  string `json:"panel_url"`
+	Mode      string `json:"mode"`
+	MachineID *int   `json:"machine_id"`
 }
 
 type installMeta struct {
@@ -455,8 +452,6 @@ func run(args []string) error {
 		return runService(args[1:])
 	case "logs", "log":
 		return runService([]string{"logs"})
-	case "health":
-		return runHealth()
 	case "bind":
 		return runBind(args[1:])
 	case "bind-machine":
@@ -490,9 +485,7 @@ func printUsage() {
   fbctl instance list [--output text|json]
   fbctl instance get <id> [--output text|json]
   fbctl config init --panel-url URL --token TOKEN --machine-id ID [flags]
-  fbctl config health-port [--config PATH]
   fbctl service status|start|stop|restart|enable|disable|logs
-  fbctl health
   fbctl bind add-machine --panel-url URL --token TOKEN --machine-id ID
   fbctl bind remove <instance-id>
   fbctl bind remove-machine --panel URL --machine-id ID
@@ -522,9 +515,6 @@ func runStatus() error {
 	svc := systemctlState()
 	fmt.Printf("  service:  %s\n", svc)
 
-	// Health
-	health := instanceAwareHealth()
-	fmt.Printf("  health:   %s\n", health)
 	fmt.Println()
 
 	// Instance list
@@ -600,15 +590,6 @@ func runService(args []string) error {
 	default:
 		return fmt.Errorf("unknown service command: %s", sub)
 	}
-}
-
-func runHealth() error {
-	h := instanceAwareHealth()
-	fmt.Println(h)
-	if h == "down" {
-		return errors.New("health check failed")
-	}
-	return nil
 }
 
 func runBind(args []string) error {
@@ -1334,7 +1315,6 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				Level:  inst.Log.Level,
 				Output: inst.Log.Output,
 			},
-			HealthPort: inst.HealthPort,
 		}
 		if inst.Node.PushInterval != 0 || inst.Node.PullInterval != 0 || inst.Node.TrackInterval != 0 || inst.Node.DeviceReportInterval != 0 {
 			fi.Node = &fileNodeConfig{
@@ -1436,7 +1416,6 @@ func collectRowsFromMeta() ([]instanceRow, error) {
 		return nil, err
 	}
 	serviceStatus := systemctlState()
-	healthStatus := healthStatus()
 	rows := make([]instanceRow, 0, len(meta.Instances))
 	for _, inst := range meta.Instances {
 		rows = append(rows, instanceRow{
@@ -1445,7 +1424,6 @@ func collectRowsFromMeta() ([]instanceRow, error) {
 			Panel:   inst.PanelURL,
 			Target:  formatTarget(inst.MachineID),
 			Service: serviceStatus,
-			Health:  healthStatus,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
@@ -1462,7 +1440,6 @@ func collectRowsFromConfig() ([]instanceRow, error) {
 		return nil, err
 	}
 	serviceStatus := systemctlState()
-	healthStatus := healthStatus()
 	rows := make([]instanceRow, 0, len(instances))
 	for _, inst := range instances {
 		rows = append(rows, instanceRow{
@@ -1471,7 +1448,6 @@ func collectRowsFromConfig() ([]instanceRow, error) {
 			Panel:   inst.Panel.URL,
 			Target:  formatTarget(machineIDPtr(inst)),
 			Service: serviceStatus,
-			Health:  healthStatus,
 		})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
@@ -1486,9 +1462,9 @@ func printRows(rows []instanceRow, output string) error {
 	}
 	var buf bytes.Buffer
 	tw := tabwriter.NewWriter(&buf, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tMODE\tPANEL\tTARGET\tSERVICE\tHEALTH")
+	fmt.Fprintln(tw, "ID\tMODE\tPANEL\tTARGET\tSERVICE")
 	for _, row := range rows {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", row.ID, row.Mode, row.Panel, row.Target, row.Service, row.Health)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", row.ID, row.Mode, row.Panel, row.Target, row.Service)
 	}
 	tw.Flush()
 	_, err := fmt.Print(buf.String())
@@ -1530,49 +1506,6 @@ func systemctlState() string {
 	}
 }
 
-func healthStatus() string {
-	return instanceAwareHealth()
-}
-
-func instanceAwareHealth() string {
-	port := 0
-	// Try meta first (fast path, no YAML parse).
-	if meta, err := loadInstallMeta(defaultMetaPath); err == nil {
-		for _, inst := range meta.Instances {
-			if inst.HealthPort > 0 {
-				port = inst.HealthPort
-				break
-			}
-		}
-	}
-	// Fall back to config — GetHealthPort returns DefaultHealthPort (65530) when nil.
-	if port == 0 {
-		if root, err := loadWritableRootConfig(defaultConfigPath); err == nil {
-			instances, _ := root.NormalizeInstances()
-			for _, inst := range instances {
-				if hp := inst.GetHealthPort(); hp > 0 {
-					port = hp
-					break
-				}
-			}
-		}
-	}
-	if port == 0 {
-		return "disabled"
-	}
-	url := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "down"
-	}
-	resp.Body.Close()
-	if resp.StatusCode == 200 {
-		return "ok"
-	}
-	return "down"
-}
-
 func formatTarget(machineID *int) string {
 	if machineID != nil && *machineID > 0 {
 		return fmt.Sprintf("machine_id=%d", *machineID)
@@ -1600,13 +1533,11 @@ func machineIDPtr(cfg *config.Config) *int {
 
 func runConfig(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: fbctl config <init|health-port>")
+		return errors.New("usage: fbctl config <init>")
 	}
 	switch args[0] {
 	case "init":
 		return runConfigInit(args[1:])
-	case "health-port":
-		return runConfigHealthPort(args[1:])
 	default:
 		return fmt.Errorf("unknown config command: %s", args[0])
 	}
@@ -1632,7 +1563,6 @@ func runConfigInit(args []string) error {
 		nodeID         int
 		nodeType       string
 		machineID      int
-		healthPort     = -1 // -1 = not explicitly set → nil (use DefaultHealthPort)
 		gomemlimit     string
 		gogc           int
 		installRoot    string
@@ -1683,13 +1613,6 @@ func runConfigInit(args []string) error {
 				return fmt.Errorf("invalid --machine-id: %w", err)
 			}
 			machineID = v
-		case "--health-port":
-			i++
-			v, err := strconv.Atoi(args[i])
-			if err != nil {
-				return fmt.Errorf("invalid --health-port: %w", err)
-			}
-			healthPort = v
 		case "--gomemlimit":
 			i++
 			gomemlimit = args[i]
@@ -1740,10 +1663,6 @@ func runConfigInit(args []string) error {
 		Log:     config.LogConfig{Level: "info", Output: "stdout"},
 		Machine: &config.MachineConfig{MachineID: machineID},
 	}
-	if healthPort >= 0 {
-		inst.HealthPort = &healthPort
-	}
-
 	// Generate deterministic instance ID.
 	instanceID, err := inst.AutoInstanceID()
 	if err != nil {
@@ -1896,11 +1815,10 @@ func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latest
 			latestID = id
 		}
 		item := instanceSummary{
-			ID:         id,
-			PanelURL:   inst.Panel.URL,
-			Mode:       instanceMode(inst),
-			MachineID:  machineIDPtr(&inst),
-			HealthPort: inst.GetHealthPort(),
+			ID:        id,
+			PanelURL:  inst.Panel.URL,
+			Mode:      instanceMode(inst),
+			MachineID: machineIDPtr(&inst),
 		}
 		items = append(items, item)
 	}
@@ -1918,41 +1836,4 @@ func writeInstallMetaVersioned(path string, root *config.RootConfig, ver, latest
 	}
 	data = append(data, '\n')
 	return os.WriteFile(path, data, 0o644)
-}
-
-// runConfigHealthPort reads health_port from an existing config file and
-// prints it to stdout. Returns the default 65530 if the file has no
-// explicit health_port.
-func runConfigHealthPort(args []string) error {
-	cfgPath := defaultConfigPath
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--config" && i+1 < len(args) {
-			i++
-			cfgPath = args[i]
-		}
-	}
-	data, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return nil // file not found → no health port
-	}
-	root := &config.RootConfig{}
-	if err := yaml.Unmarshal(data, root); err != nil {
-		return nil
-	}
-	// Check instances first, then legacy top-level.
-	if len(root.Instances) > 0 {
-		for _, inst := range root.Instances {
-			if inst.HealthPort != nil && *inst.HealthPort > 0 {
-				fmt.Println(*inst.HealthPort)
-				return nil
-			}
-		}
-	}
-	if root.Config.HealthPort != nil && *root.Config.HealthPort > 0 {
-		fmt.Println(*root.Config.HealthPort)
-		return nil
-	}
-	// No explicit health_port anywhere in config → default
-	fmt.Println(config.DefaultHealthPort)
-	return nil
 }

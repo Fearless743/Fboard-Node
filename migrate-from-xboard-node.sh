@@ -484,7 +484,7 @@ validate_and_start() {
   fi
 
   if [ "$DRY_RUN" -eq 0 ]; then
-    if "$NEW_CLI" config health-port --config "${NEW_ROOT}/config.yml" >/dev/null 2>&1; then
+    if "$NEW_CLI" list >/dev/null 2>&1; then
       log_info "Config readable"
     fi
   fi

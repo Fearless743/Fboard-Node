@@ -36,7 +36,6 @@ NODE_ID=""
 NODE_TYPE=""
 MACHINE_ID=""
 RELEASE_VERSION="${DEFAULT_RELEASE_VERSION}"
-HEALTH_PORT=""
 RUNTIME_GOMEMLIMIT=""
 RUNTIME_GOGC=""
 BINARY_SOURCE=""
@@ -116,11 +115,6 @@ rollback_install() {
     fi
     if [ "$SERVICE_EXISTED" -eq 1 ] || [ -f "$SERVICE_PATH" ]; then
         service_restart || true
-        if ! wait_for_health; then
-            log_error "Rollback completed but restored service did not become healthy"
-            show_recent_logs
-            return 1
-        fi
     else
         service_disable || true
     fi
@@ -166,7 +160,6 @@ usage() {
     --version           Release version or latest (default: latest)
     --binary            Use a local fboard-node binary path instead of downloading
     --fbctl-binary      Use a local fbctl binary path instead of downloading
-    --health-port       Local health port (default: 65530, use 0 to disable)
     --gomemlimit        Runtime GOMEMLIMIT value, e.g. 256MiB
     --gogc              Runtime GOGC value, e.g. 50
     --force-reconfigure Overwrite an existing install even if mode/target changed
@@ -223,10 +216,6 @@ parse_args() {
                 ;;
             --fbctl-binary)
                 CLI_BINARY_SOURCE="$2"
-                shift 2
-                ;;
-            --health-port)
-                HEALTH_PORT="$2"
                 shift 2
                 ;;
             --gomemlimit)
@@ -673,9 +662,6 @@ render_config() {
         init_args+=(--credentials-in "$CREDENTIALS_FILE")
     fi
     init_args+=(--machine-id "$MACHINE_ID")
-    if [ -n "$HEALTH_PORT" ]; then
-        init_args+=(--health-port "$HEALTH_PORT")
-    fi
     if [ -n "$RUNTIME_GOMEMLIMIT" ]; then
         init_args+=(--gomemlimit "$RUNTIME_GOMEMLIMIT")
     fi
@@ -871,41 +857,8 @@ install_staged_files() {
     service_enable
 }
 
-wait_for_health() {
-    local port="${HEALTH_PORT:-65530}"
-    # 显式 --health-port 0 → 不探活
-    if [ "$port" = "0" ]; then
-        return 0
-    fi
-    local attempt=0
-    local max_attempts=30
-    while [ "$attempt" -lt "$max_attempts" ]; do
-        if service_is_active; then
-            if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null 2>&1; then
-                return 0
-            fi
-        fi
-        sleep 1
-        attempt=$((attempt + 1))
-    done
-    return 1
-}
-
-show_recent_logs() {
-    if [ "$INIT_SYSTEM" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
-        journalctl -u "${SERVICE_NAME}.service" -n 30 --no-pager || true
-    elif [ -f /var/log/fboard-node.log ]; then
-        tail -n 30 /var/log/fboard-node.log || true
-    fi
-}
-
 start_service() {
     service_restart || service_start
-    if ! wait_for_health; then
-        log_error "Service failed health check"
-        show_recent_logs
-        return 1
-    fi
 }
 
 perform_install() {
@@ -926,9 +879,6 @@ perform_install() {
     log_info "Service: ${SERVICE_NAME}"
     log_info "Config: ${CONFIG_FILE}"
     log_info "Credentials: ${CREDENTIALS_FILE}"
-    if [ -n "$HEALTH_PORT" ]; then
-        log_info "Health: http://127.0.0.1:${HEALTH_PORT}/healthz"
-    fi
     log_info "CLI: ${CLI_PATH}  (run '${CLI_PATH} list' if fbctl is not in PATH)"
 }
 
@@ -964,10 +914,6 @@ perform_upgrade() {
             ;;
     esac
     service_restart
-    if ! wait_for_health; then
-        log_warn "Upgrade health check failed — service is running but health endpoint unreachable"
-        show_recent_logs
-    fi
     log_info "Upgrade succeeded"
 }
 

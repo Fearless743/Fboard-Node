@@ -599,17 +599,13 @@ func (o *Orchestrator) onWSAuth(auth panel.AuthInfo) {
 }
 
 // onWSEvent routes a WS event to the correct node's channel.
-// Machine-level events (sync.nodes / sync.logs / upgrade / kernel / legacy restart) are handled here.
+// Machine-level events (sync.nodes / upgrade / kernel / legacy restart) are handled here.
 func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 	switch event.Type {
 	case panel.WSEventSyncNodes:
 		o.log().Info("machine received sync.nodes, reconciling")
 		o.lastWSNodesAt.Store(time.Now().UnixNano())
 		o.applyNodes(event.Nodes, "ws")
-		return
-
-	case panel.WSEventSyncLogs:
-		o.handleSyncLogs(event)
 		return
 
 	case panel.WSEventSyncUpgrade:
@@ -647,27 +643,6 @@ func (o *Orchestrator) onWSEvent(event panel.WSEvent) {
 		return
 	}
 	mailbox.Apply(translated)
-}
-
-// handleSyncLogs replies to the panel with recent in-memory process logs.
-func (o *Orchestrator) handleSyncLogs(event panel.WSEvent) {
-	if o.ws == nil {
-		o.log().Warn("machine sync.logs requested but ws is nil")
-		return
-	}
-	limit := event.LogLimit
-	if limit <= 0 {
-		limit = 500
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	lines := nlog.Recent(o.machineID, limit)
-	if lines == nil {
-		lines = []string{}
-	}
-	o.log().Debug("machine replying sync.logs", "machine_id", o.machineID, "lines", len(lines), "req_id", event.LogReqID)
-	o.ws.SendReportLogs(lines, event.LogReqID)
 }
 
 // resolveFbctl locates the fbctl binary via opsutil (PATH + common install paths).

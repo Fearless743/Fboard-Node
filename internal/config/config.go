@@ -18,9 +18,6 @@ import (
 )
 
 // removedModesHint is appended to config errors for legacy node/standalone configs.
-const DefaultHealthPort = 65530
-
-// removedModesHint is appended to config errors for legacy node/standalone configs.
 const removedModesHint = "node mode and standalone have been removed; use machine: {machine_id, token} (see migrate-from-xboard-node.sh / fbctl config init)"
 
 type Config struct {
@@ -32,22 +29,11 @@ type Config struct {
 	Log        LogConfig     `yaml:"log"`
 	Runtime    RuntimeConfig `yaml:"runtime"`
 	WS         WSConfig      `yaml:"ws"`
-	// HealthPort enables a lightweight HTTP health-check endpoint on the
-	// given port. nil / absent = DefaultHealthPort (65530). 0 = disabled.
-	HealthPort *int `yaml:"health_port,omitempty"`
 
 	// Machine identifies this process as a panel-managed machine that
 	// dynamically discovers and runs all nodes bound to it over WS
 	// (auth.success / sync.nodes). This is the only supported panel mode.
 	Machine *MachineConfig `yaml:"machine,omitempty"`
-}
-
-// GetHealthPort returns the effective health port: value set, or DefaultHealthPort if nil.
-func (c *Config) GetHealthPort() int {
-	if c.HealthPort == nil {
-		return DefaultHealthPort
-	}
-	return *c.HealthPort
 }
 
 // MachineConfig identifies this process as a panel-managed machine that
@@ -883,9 +869,8 @@ func InitLogger(cfg LogConfig) {
 }
 
 // ValidateStartupLayout checks that multiple instances do not conflict on
-// health ports or kernel config directories.
+// kernel config directories.
 func ValidateStartupLayout(instances []*Config) error {
-	healthPorts := make(map[int]string)
 	configDirs := make(map[string]string)
 	for _, instance := range instances {
 		if instance == nil {
@@ -894,16 +879,6 @@ func ValidateStartupLayout(instances []*Config) error {
 		owner := instance.InstanceID
 		if !instance.IsMachineMode() {
 			return fmt.Errorf("%s: machine mode is required; %s", owner, removedModesHint)
-		}
-		// Only check for conflicts on explicitly-set health_port values.
-		// nil / absent means the instance inherits the process default (65530)
-		// and the health server is shared per-process anyway.
-		if instance.HealthPort != nil && *instance.HealthPort > 0 {
-			hp := *instance.HealthPort
-			if other, ok := healthPorts[hp]; ok {
-				return fmt.Errorf("health_port %d is used by both %s and %s", hp, other, owner)
-			}
-			healthPorts[hp] = owner
 		}
 		if dir := strings.TrimSpace(instance.Kernel.ConfigDir); dir != "" {
 			if other, ok := configDirs[dir]; ok && other != owner {
