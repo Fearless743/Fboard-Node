@@ -84,6 +84,7 @@ type Xray struct {
 	inboundTag      string
 	lastKernelHash  string
 	cumTraffic      map[int][2]int64
+	statKeyCache    map[int][2]string // userID → {uplink, downlink} counter keys
 	speedLimitFunc  func(string) *rate.Limiter
 
 	// running is set after a successful Start and cleared before shutdown.
@@ -93,8 +94,9 @@ type Xray struct {
 
 func New(cfg config.KernelConfig) *Xray {
 	return &Xray{
-		cfg:        cfg,
-		cumTraffic: make(map[int][2]int64),
+		cfg:          cfg,
+		cumTraffic:   make(map[int][2]int64),
+		statKeyCache: make(map[int][2]string),
 	}
 }
 
@@ -260,14 +262,24 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 
 	x.mu.Lock()
 	ld := x.limitDispatcher
+	x.mu.Unlock()
+
+	// No active connections means no stats counter can advance. Skip the
+	// O(users) aggregate walk entirely. Counters are left untouched (no
+	// Set(0)), so any deferred delta is picked up in full on the next poll
+	// that has connections — nothing is lost, just reported one tick later.
+	if ld != nil {
+		aliveIPs, connCount = ld.GetConnectionState()
+		if connCount == 0 {
+			return nil, aliveIPs, 0, nil
+		}
+	}
+
+	x.mu.Lock()
 	traffic, err = x.aggregateStats()
 	x.mu.Unlock()
 	if err != nil {
 		return nil, nil, 0, err
-	}
-
-	if ld != nil {
-		aliveIPs, connCount = ld.GetConnectionState()
 	}
 	return traffic, aliveIPs, connCount, nil
 }
@@ -849,6 +861,22 @@ func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	}
 }
 
+// statKeys returns cached counter keys for a user. Building these strings on
+// every poll is O(users) allocations; cache them once per user instead.
+// Must be called with x.mu held.
+func (x *Xray) statKeys(userID int) [2]string {
+	if keys, ok := x.statKeyCache[userID]; ok {
+		return keys
+	}
+	email := userEmail(userID)
+	keys := [2]string{
+		"user>>>" + email + ">>>traffic>>>uplink",
+		"user>>>" + email + ">>>traffic>>>downlink",
+	}
+	x.statKeyCache[userID] = keys
+	return keys
+}
+
 // aggregateStats is a fallback path that reads xray's built-in stats counters
 // when LimitDispatcher is not available. Returns per-user cumulative traffic.
 // Must be called with x.mu held.
@@ -864,13 +892,13 @@ func (x *Xray) aggregateStats() (map[int][2]int64, error) {
 
 	traffic := make(map[int][2]int64)
 	for _, u := range x.users {
-		email := userEmail(u.ID)
+		keys := x.statKeys(u.ID)
 
 		var dUp, dDown int64
-		if c := mgr.GetCounter("user>>>" + email + ">>>traffic>>>uplink"); c != nil {
+		if c := mgr.GetCounter(keys[0]); c != nil {
 			dUp = c.Set(0)
 		}
-		if c := mgr.GetCounter("user>>>" + email + ">>>traffic>>>downlink"); c != nil {
+		if c := mgr.GetCounter(keys[1]); c != nil {
 			dDown = c.Set(0)
 		}
 
