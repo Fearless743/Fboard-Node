@@ -1332,3 +1332,119 @@ func TestApplyTCPFastOpen(t *testing.T) {
 		t.Fatal("disabled TFO must not add sockopt")
 	}
 }
+
+func TestNormalizeOutboundSettings_VNext(t *testing.T) {
+	settings := map[string]any{
+		"vnext": []any{
+			map[string]any{
+				"address": "example.com",
+				"port":    float64(443),
+				"users": []any{
+					map[string]any{"id": "uuid-1", "flow": "xtls-rprx-vision", "encryption": "none"},
+				},
+			},
+		},
+	}
+	got := normalizeOutboundSettings(settings)
+	if got["address"] != "example.com" || got["id"] != "uuid-1" {
+		t.Fatalf("vnext not flattened: %#v", got)
+	}
+	if got["flow"] != "xtls-rprx-vision" || got["encryption"] != "none" {
+		t.Fatalf("user fields not lifted: %#v", got)
+	}
+	if _, ok := got["vnext"]; ok {
+		t.Fatal("legacy vnext key must be removed")
+	}
+	if _, ok := got["users"]; ok {
+		t.Fatal("endpoint users array must not be copied into flat settings")
+	}
+	if _, ok := settings["vnext"]; !ok {
+		t.Fatal("input settings must not be mutated")
+	}
+}
+
+func TestNormalizeOutboundSettings_Servers(t *testing.T) {
+	settings := map[string]any{
+		"servers": []map[string]any{
+			{"address": "1.2.3.4", "port": 8388, "method": "2022-blake3-aes-128-gcm", "password": "pw"},
+		},
+	}
+	got := normalizeOutboundSettings(settings)
+	if got["address"] != "1.2.3.4" || got["method"] != "2022-blake3-aes-128-gcm" || got["password"] != "pw" {
+		t.Fatalf("servers not flattened: %#v", got)
+	}
+	if _, ok := got["servers"]; ok {
+		t.Fatal("legacy servers key must be removed")
+	}
+}
+
+func TestNormalizeOutboundSettings_FlatWins(t *testing.T) {
+	settings := map[string]any{
+		"address": "flat.example",
+		"vnext": []any{
+			map[string]any{"address": "nested.example", "users": []any{map[string]any{"id": "nested-id"}}},
+		},
+	}
+	got := normalizeOutboundSettings(settings)
+	if got["address"] != "flat.example" {
+		t.Fatalf("flat address must win over nested: %v", got["address"])
+	}
+	if got["id"] != "nested-id" {
+		t.Fatalf("missing nested user fields: %#v", got)
+	}
+}
+
+func TestOutboundConfigToXray_MuxPlacement(t *testing.T) {
+	settings := map[string]any{
+		"address":   "example.com",
+		"multiplex": map[string]any{"enabled": true, "concurrency": 8},
+	}
+	got := outboundConfigToXray(model.OutboundConfig{Tag: "proxy", Protocol: "vless", Settings: settings})
+	flat := got["settings"].(map[string]any)
+	if muxInSettings {
+		if _, ok := got["mux"]; ok {
+			t.Fatal("legacy top-level mux must not be emitted for the new kernel")
+		}
+		if _, ok := flat["multiplex"]; !ok {
+			t.Fatal("settings.multiplex must be kept for the new kernel")
+		}
+	} else {
+		if _, ok := got["mux"]; !ok {
+			t.Fatal("legacy kernel needs top-level mux")
+		}
+		if _, ok := flat["multiplex"]; ok {
+			t.Fatal("settings.multiplex must be moved out for the legacy kernel")
+		}
+	}
+}
+
+func TestBuildConfig_StaticOutboundNormalized(t *testing.T) {
+	kcfg := testKernelCfg
+	kcfg.CustomOutbound = []map[string]any{
+		{
+			"tag":      "legacy",
+			"protocol": "vless",
+			"settings": map[string]any{
+				"vnext": []any{
+					map[string]any{"address": "static.example", "port": 443, "users": []any{map[string]any{"id": "static-id", "encryption": "none"}}},
+				},
+			},
+		},
+	}
+	nc := &panel.NodeConfig{Protocol: "vmess", ServerPort: 10086}
+	cfg := buildConfig(kcfg, testNodeSpec(nc), testUsers, kernel.TLSCert{})
+	var found M
+	for _, ob := range cfg["outbounds"].([]M) {
+		if ob["tag"] == "legacy" {
+			found = ob
+			break
+		}
+	}
+	if found == nil {
+		t.Fatal("static outbound missing")
+	}
+	s := found["settings"].(map[string]any)
+	if s["address"] != "static.example" || s["id"] != "static-id" {
+		t.Fatalf("static outbound settings not normalized: %#v", s)
+	}
+}

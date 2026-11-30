@@ -19,6 +19,118 @@ import (
 // M is a shorthand for building JSON-like maps
 type M = map[string]interface{}
 
+// muxInSettings selects where multiplex settings are emitted for outbounds.
+// The vendored kernel reads the legacy top-level "mux" field; newer Xray-core
+// (>= 26.9) reads "settings.multiplex" and rejects the legacy field. Flip this
+// constant when vendoring a newer kernel — the input side already accepts both.
+const muxInSettings = false
+
+// firstMap returns the first element of a decoded JSON/YAML array when it is a
+// map, so legacy nested outbound settings can be unwrapped generically.
+func firstMap(v any) map[string]any {
+	switch xs := v.(type) {
+	case []any:
+		if len(xs) > 0 {
+			if m, ok := xs[0].(map[string]any); ok {
+				return m
+			}
+		}
+	case []map[string]any:
+		if len(xs) > 0 {
+			return xs[0]
+		}
+	}
+	return nil
+}
+
+// mergeMissing copies src keys into dst without overwriting existing values,
+// so an explicit flat field always wins over a legacy nested one.
+func mergeMissing(dst, src map[string]any) {
+	if len(src) == 0 {
+		return
+	}
+	for k, v := range src {
+		if k == "users" || k == "vnext" || k == "servers" {
+			continue
+		}
+		if _, exists := dst[k]; !exists {
+			dst[k] = v
+		}
+	}
+}
+
+// normalizeOutboundSettings converts legacy nested outbound settings into the
+// flat form understood by both the vendored kernel and current Xray-core.
+// "vnext" (VLESS/VMess) and "servers" (SS/Trojan/Socks/HTTP) are unwrapped to
+// their first endpoint, and that endpoint's first user is lifted up as well.
+// The input map is never mutated.
+func normalizeOutboundSettings(settings map[string]any) map[string]any {
+	if len(settings) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(settings))
+	for k, v := range settings {
+		if k == "vnext" || k == "servers" {
+			continue
+		}
+		out[k] = v
+	}
+	var endpoint map[string]any
+	for _, key := range []string{"vnext", "servers"} {
+		if m := firstMap(settings[key]); m != nil {
+			endpoint = m
+			break
+		}
+	}
+	mergeMissing(out, endpoint)
+	if endpoint != nil {
+		mergeMissing(out, firstMap(endpoint["users"]))
+	}
+	return out
+}
+
+// normalizeOutbound normalizes a whole outbound object: settings are flattened
+// and mux settings are placed where the vendored kernel expects them. It does
+// not mutate the input.
+func normalizeOutbound(raw M) M {
+	if raw == nil {
+		return nil
+	}
+	out := make(M, len(raw)+1)
+	for k, v := range raw {
+		if k == "settings" || k == "mux" {
+			continue
+		}
+		out[k] = v
+	}
+	settings := normalizeOutboundSettings(toAnyMapNullable(raw["settings"]))
+	if muxInSettings {
+		if legacy, ok := toAnyMap(raw["mux"]); ok && len(legacy) > 0 {
+			if settings == nil {
+				settings = make(map[string]any)
+			}
+			if _, exists := settings["multiplex"]; !exists {
+				settings["multiplex"] = legacy
+			}
+		}
+	} else if settings != nil {
+		if mx, ok := settings["multiplex"].(map[string]any); ok {
+			out["mux"] = mx
+			delete(settings, "multiplex")
+		}
+	}
+	if len(settings) > 0 {
+		out["settings"] = settings
+	}
+	return out
+}
+
+// toAnyMapNullable is toAnyMap without the ok result, for map-valued fields.
+func toAnyMapNullable(v any) map[string]any {
+	m, _ := toAnyMap(v)
+	return m
+}
+
 // privateIPCidrs lists RFC 1918 and other private/reserved IPv4+IPv6 ranges.
 var privateIPCidrs = []string{
 	"10.0.0.0/8",
@@ -120,7 +232,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 		if tag != "" {
 			tags[strings.ToLower(tag)] = true
 		}
-		outbounds = append(outbounds, M(co))
+		outbounds = append(outbounds, normalizeOutbound(M(co)))
 	}
 
 	// Add default outbounds only if not already defined (Issue #1: Panel priority)
@@ -198,8 +310,10 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 }
 
 // outboundConfigToXray converts a structured OutboundConfig (from the panel)
-// into an Xray outbound object. Xray uses a nested layout where protocol-
-// specific fields go inside a "settings" key, and chain proxying uses "proxySettings".
+// into an Xray outbound object. Protocol-specific fields go inside "settings",
+// chain proxying uses "proxySettings". Legacy nested settings and the mux
+// field position are normalized so panel configs keep working after a kernel
+// upgrade (#7505 / #7364).
 func outboundConfigToXray(oc model.OutboundConfig) M {
 	m := M{
 		"protocol": oc.Protocol,
@@ -208,6 +322,7 @@ func outboundConfigToXray(oc model.OutboundConfig) M {
 	if len(oc.Settings) > 0 {
 		m["settings"] = oc.Settings
 	}
+	m = normalizeOutbound(m)
 	if oc.ProxyTag != "" {
 		m["proxySettings"] = M{"tag": oc.ProxyTag}
 	}
