@@ -5,6 +5,7 @@ import (
 	go_errors "errors"
 	"io"
 	"math/rand"
+	"slices"
 
 	"github.com/apernet/quic-go"
 	"github.com/fearless743/fboard-node/internal/xraycore/common"
@@ -176,6 +177,9 @@ type UDPWriter struct {
 	Writer io.Writer
 	buf    []byte
 	addr   string
+	// Last b.UDP and its NetAddr, which allocates on every call.
+	lastUDP     net.Destination
+	lastUDPAddr string
 }
 
 func (w *UDPWriter) sendMsg(msg *UDPMessage) error {
@@ -197,7 +201,11 @@ func (w *UDPWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 
 		addr := w.addr
 		if b.UDP != nil {
-			addr = b.UDP.NetAddr()
+			if *b.UDP != w.lastUDP {
+				w.lastUDP = *b.UDP
+				w.lastUDPAddr = b.UDP.NetAddr()
+			}
+			addr = w.lastUDPAddr
 		}
 
 		msg := &UDPMessage{
@@ -240,6 +248,10 @@ type UDPReader struct {
 	df        *Defragger
 	firstMsg  *UDPMessage
 	firstDest *net.Destination
+	// Reused parse state to avoid per-packet allocations.
+	lastAddr string
+	lastDest net.Destination
+	msg      UDPMessage
 }
 
 func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
@@ -258,9 +270,15 @@ func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			return nil, err
 		}
 
-		msg, err := ParseUDPMessage(r.buf[:n])
-		if err != nil {
+		if err := parseUDPMessage(r.buf[:n], r.lastAddr, &r.msg); err != nil {
 			continue
+		}
+		msg := &r.msg
+		if msg.FragCount > 1 {
+			// The defragger keeps fragments between calls, so they must not alias r.buf.
+			frag := *msg
+			frag.Data = slices.Clone(msg.Data)
+			msg = &frag
 		}
 
 		dfMsg := r.df.Feed(msg)
@@ -268,11 +286,16 @@ func (r *UDPReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 			continue
 		}
 
-		dest, err := net.ParseDestination("udp:" + dfMsg.Addr)
-		if err != nil {
-			errors.LogDebug(context.Background(), dfMsg.Addr, " ParseDestination err ", err)
-			continue
+		if dfMsg.Addr != r.lastAddr {
+			dest, err := net.ParseDestination("udp:" + dfMsg.Addr)
+			if err != nil {
+				errors.LogDebug(context.Background(), dfMsg.Addr, " ParseDestination err ", err)
+				continue
+			}
+			r.lastAddr = dfMsg.Addr
+			r.lastDest = dest
 		}
+		dest := r.lastDest
 
 		buffer := buf.New()
 		buffer.Write(dfMsg.Data)

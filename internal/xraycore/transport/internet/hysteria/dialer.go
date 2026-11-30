@@ -257,9 +257,9 @@ func (c *client) dial() error {
 	// source connection ID, as Chrome does, so the generator has to be set here
 	// rather than left at the 4-byte default.
 	tr := &quic.Transport{
-		Conn:                     pktConn,
-		DisableGSO:               quicParams.DisableGso,
-		ConnectionIDGenerator:    quic.ZeroLengthConnectionIDGenerator{},
+		Conn:                  pktConn,
+		DisableGSO:            quicParams.DisableGso,
+		ConnectionIDGenerator: quic.ZeroLengthConnectionIDGenerator{},
 	}
 	var quicConn *quic.Conn
 	rt := &http3.Transport{
@@ -303,8 +303,8 @@ func (c *client) dial() error {
 	_ = resp.Body.Close()
 
 	serverUdp, _ := strconv.ParseBool(resp.Header.Get(ResponseHeaderUDPEnabled))
-	serverAuto := resp.Header.Get(CommonHeaderCCRX)
-	serverDown, _ := strconv.ParseUint(serverAuto, 10, 64)
+	remoteRx, _ := strconv.ParseUint(resp.Header.Get(CommonHeaderCCRX), 10, 64)
+	tx := quicParams.BrutalUp
 
 	switch quicParams.Congestion {
 	case "reno":
@@ -313,12 +313,15 @@ func (c *client) dial() error {
 		errors.LogDebug(c.ctx, "congestion bbr ", quicParams.BbrProfile)
 		congestion.UseBBR(quicConn, bbr.Profile(quicParams.BbrProfile))
 	case "brutal", "":
-		if serverAuto == "auto" || quicParams.BrutalUp == 0 || serverDown == 0 {
+		if tx == 0 {
 			errors.LogDebug(c.ctx, "congestion bbr ", quicParams.BbrProfile)
 			congestion.UseBBR(quicConn, bbr.Profile(quicParams.BbrProfile))
 		} else {
-			errors.LogDebug(c.ctx, "congestion brutal bytes per second ", min(quicParams.BrutalUp, serverDown))
-			congestion.UseBrutal(quicConn, min(quicParams.BrutalUp, serverDown))
+			if remoteRx > 0 {
+				tx = min(tx, remoteRx)
+			}
+			errors.LogDebug(c.ctx, "congestion brutal bytes per second ", tx)
+			congestion.UseBrutal(quicConn, tx)
 		}
 	case "force-brutal":
 		errors.LogDebug(c.ctx, "congestion brutal bytes per second ", quicParams.BrutalUp)
