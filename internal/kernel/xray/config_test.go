@@ -1448,3 +1448,58 @@ func TestBuildConfig_StaticOutboundNormalized(t *testing.T) {
 		t.Fatalf("static outbound settings not normalized: %#v", s)
 	}
 }
+
+func TestOutboundConfigToXray_PanelJSON(t *testing.T) {
+	// The panel stores custom_outbounds verbatim from the admin JSON textarea.
+	// Both the UI's flat example and the legacy nested form must be accepted.
+	cases := []struct {
+		name     string
+		raw      string
+		wantAddr string
+		wantID   string
+	}{
+		{
+			name:     "flat (admin placeholder style)",
+			raw:      `{"tag":"flat","protocol":"vless","settings":{"address":"flat.example","port":443,"id":"flat-id","encryption":"none"}}`,
+			wantAddr: "flat.example",
+			wantID:   "flat-id",
+		},
+		{
+			name:     "legacy nested vnext",
+			raw:      `{"tag":"legacy","protocol":"vless","settings":{"vnext":[{"address":"nested.example","port":443,"users":[{"id":"nested-id","encryption":"none"}]}]},"proxy_tag":"direct"}`,
+			wantAddr: "nested.example",
+			wantID:   "nested-id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var pc panel.OutboundConfig
+			if err := json.Unmarshal([]byte(tc.raw), &pc); err != nil {
+				t.Fatal(err)
+			}
+			oc := model.OutboundConfig{
+				Tag:      pc.Tag,
+				Protocol: pc.Protocol,
+				Settings: pc.Settings,
+				ProxyTag: pc.ProxyTag,
+			}
+			got := outboundConfigToXray(oc)
+			s, ok := got["settings"].(map[string]any)
+			if !ok {
+				t.Fatalf("settings missing: %#v", got)
+			}
+			if s["address"] != tc.wantAddr || s["id"] != tc.wantID {
+				t.Fatalf("settings = %#v, want address=%s id=%s", s, tc.wantAddr, tc.wantID)
+			}
+			if _, exists := s["vnext"]; exists {
+				t.Fatal("legacy vnext key survived normalization")
+			}
+			if tc.name == "legacy nested vnext" {
+				ps, ok := got["proxySettings"].(M)
+				if !ok || ps["tag"] != "direct" {
+					t.Fatalf("proxySettings lost: %#v", got["proxySettings"])
+				}
+			}
+		})
+	}
+}
