@@ -798,7 +798,9 @@ func marshalConfig(cfg config.KernelConfig, nc *model.NodeSpec, users []model.Us
 // startWithTimeout runs instance.Start() with a bounded deadline.
 func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 	done := make(chan error, 1)
+	startExited := make(chan struct{})
 	go func() {
+		defer close(startExited)
 		defer func() {
 			if r := recover(); r != nil {
 				nlog.Core().Error("xray: instance start panicked",
@@ -819,6 +821,13 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 		return nil
 	case <-time.After(timeout):
 		go inst.Close()
+		// 等 Start goroutine 真正退出后再返回，避免 Close 与仍在运行的 Start
+		// 并发操作内核导致内部竞态或半启动状态。
+		select {
+		case <-startExited:
+		case <-time.After(5 * time.Second):
+			nlog.Core().Warn("xray: start goroutine did not exit after Close")
+		}
 		return fmt.Errorf("start xray: timeout after %v", timeout)
 	}
 }

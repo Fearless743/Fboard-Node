@@ -212,10 +212,12 @@ func (t *Tracker) FlushAliveIPs() map[int][]string {
 		return nil
 	}
 
-	s := t.live.Load()
-
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	// live 快照必须在锁内取：否则 Process() 可能在取快照与加锁之间发布更新，
+	// 旧快照算出的 hash 会清掉 dirty，导致一次设备变更漏报。
+	s := t.live.Load()
 
 	// Calculate hash of current aliveIPs
 	currentHash := calcAliveIPsHash(s.aliveIPs)
@@ -333,7 +335,6 @@ func (t *Tracker) RestoreAliveIPs(data map[int][]string) {
 func (t *Tracker) ActiveConnections() int {
 	return t.live.Load().connCount
 }
-
 
 // InboundSpeed returns the last observed inbound (download) speed in bytes/second.
 // Lock-free: reads from live snapshot.

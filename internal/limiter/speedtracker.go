@@ -38,7 +38,9 @@ type SpeedTracker struct {
 	// from a speed-limited user whose bucket doesn't exist yet).
 	mu sync.Mutex
 
-	// Optional callback for logging
+	// logMu protects logFunc: SetLogCallback may run from ControlKernel while
+	// UpdateBuckets reads it from the service loop.
+	logMu   sync.RWMutex
 	logFunc SpeedTrackerLogCallback
 }
 
@@ -54,7 +56,9 @@ func NewSpeedTracker(l *Limiter) *SpeedTracker {
 
 // SetLogCallback sets the logging callback.
 func (t *SpeedTracker) SetLogCallback(f SpeedTrackerLogCallback) {
+	t.logMu.Lock()
 	t.logFunc = f
+	t.logMu.Unlock()
 }
 
 // UpdateBuckets rebuilds the immutable snapshot from the current user list.
@@ -106,8 +110,11 @@ func (t *SpeedTracker) UpdateBuckets() {
 		buckets: newBuckets,
 	})
 
-	if t.logFunc != nil {
-		t.logFunc("buckets updated")
+	t.logMu.RLock()
+	logFn := t.logFunc
+	t.logMu.RUnlock()
+	if logFn != nil {
+		logFn("buckets updated")
 	}
 }
 
