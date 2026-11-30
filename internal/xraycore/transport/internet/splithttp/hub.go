@@ -16,19 +16,20 @@ import (
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3"
-	goreality "github.com/xtls/reality"
 	"github.com/fearless743/fboard-node/internal/xraycore/common"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/buf"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/errors"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/net"
 	http_proto "github.com/fearless743/fboard-node/internal/xraycore/common/protocol/http"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/signal/done"
+	"github.com/fearless743/fboard-node/internal/xraycore/common/task"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet/hysteria/congestion"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet/hysteria/congestion/bbr"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet/reality"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet/stat"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport/internet/tls"
+	goreality "github.com/xtls/reality"
 )
 
 type requestHandler struct {
@@ -75,10 +76,9 @@ func (h *requestHandler) upsertSession(sessionId string) *httpSession {
 	h.sessions.Store(sessionId, s)
 
 	shouldReap := done.New()
-	go func() {
-		time.Sleep(30 * time.Second)
+	time.AfterFunc(30*time.Second, func() {
 		shouldReap.Close()
-	}()
+	})
 	go func() {
 		select {
 		case <-shouldReap.Wait():
@@ -228,15 +228,15 @@ func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Req
 				scStreamUpServerSecs := h.config.GetNormalizedScStreamUpServerSecs()
 				referrer := request.Header.Get("Referer")
 				if referrer != "" && scStreamUpServerSecs.To > 0 {
-					go func() {
-						for {
+					writePadding := &task.Periodic{
+						Execute: func() error {
 							_, err := httpSC.Write(bytes.Repeat([]byte{'X'}, int(h.config.GetNormalizedXPaddingBytes().rand())))
-							if err != nil {
-								break
-							}
-							time.Sleep(time.Duration(scStreamUpServerSecs.rand()) * time.Second)
-						}
-					}()
+							return err
+						},
+						Interval: time.Duration(scStreamUpServerSecs.rand()) * time.Second,
+					}
+					defer writePadding.Close()
+					writePadding.Start()
 				}
 				select {
 				case <-request.Context().Done():
