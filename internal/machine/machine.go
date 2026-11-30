@@ -374,7 +374,13 @@ func (o *Orchestrator) stopNode(nodeID int) {
 
 	o.log().Info(fmt.Sprintf("machine: stopping node %d", nodeID))
 	h.cancel()
-	<-h.done
+	// 节点 Service 退出可能因 initialSetup 重试/cert 启动而较慢；这里不能无限等待，
+	// 否则一个卡住的节点会阻塞其余节点的 stopAll 清理。
+	select {
+	case <-h.done:
+	case <-time.After(15 * time.Second):
+		o.log().Warn(fmt.Sprintf("machine: node %d did not stop within 15s", nodeID))
+	}
 }
 
 func (o *Orchestrator) stopAll() {
