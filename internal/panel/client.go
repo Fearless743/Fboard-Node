@@ -98,6 +98,10 @@ type Client struct {
 
 	httpClient *http.Client
 
+	// compat is shared by the machine client and all per-node clients derived
+	// from it, so one probe latches legacy auth for the whole panel.
+	compat *authCompat
+
 	// ETag / body-hash dedupe. ETag is the primary mechanism; the body hash is
 	// a fallback for panels that do not emit ETags or proxies that strip them.
 	configETag     string
@@ -116,6 +120,26 @@ type Client struct {
 	apiFailure atomic.Uint64
 }
 
+// authCompat holds panel-auth capabilities detected at runtime. It is shared
+// between the machine-scoped client and its per-node derivatives.
+type authCompat struct {
+	// legacyQueryToken latches when the panel only honors the machine token
+	// from the query string (Fboard < d0b17ea, before Authorization: Bearer
+	// support). GET requests then keep the token in the URL: it is the only
+	// auth channel such a panel accepts.
+	legacyQueryToken atomic.Bool
+}
+
+func (c *Client) legacyAuth() bool {
+	return c.compat != nil && c.compat.legacyQueryToken.Load()
+}
+
+func (c *Client) setLegacyAuth() {
+	if c.compat != nil && c.compat.legacyQueryToken.CompareAndSwap(false, true) {
+		nlog.Core().Info("panel: using legacy query-token auth (pre-Bearer panel build detected)")
+	}
+}
+
 // NewClient creates a machine-scoped panel API client. Call ForNode to create
 // a per-node client that shares the HTTP transport and connection pool.
 func NewClient(cfg config.PanelConfig) *Client {
@@ -129,11 +153,13 @@ func NewClient(cfg config.PanelConfig) *Client {
 			Timeout:   30 * time.Second,
 			Transport: transportFor(baseURL),
 		},
+		compat: &authCompat{},
 	}
 }
 
 // ForNode returns a client bound to a specific node_id, sharing the same base
-// URL, auth and HTTP transport. ETags and body hashes start fresh per node.
+// URL, auth, auth-compat state and HTTP transport. ETags and body hashes start
+// fresh per node.
 func (c *Client) ForNode(nodeID int) *Client {
 	return &Client{
 		baseURL:    c.baseURL,
@@ -141,6 +167,7 @@ func (c *Client) ForNode(nodeID int) *Client {
 		nodeID:     nodeID,
 		machineID:  c.machineID,
 		httpClient: c.httpClient,
+		compat:     c.compat,
 	}
 }
 
@@ -363,13 +390,42 @@ func (c *Client) postRequest(ctx context.Context, path string, payload map[strin
 }
 
 func (c *Client) doRequest(ctx context.Context, method, path string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	legacy := c.legacyAuth()
 	fullURL := c.baseURL + path
-	var bodyReader io.Reader
 	if method == http.MethodGet {
-		fullURL += "?" + c.authQuery().Encode()
-	} else if body != nil {
+		fullURL += "?" + c.authQuery(legacy).Encode()
+	}
+
+	resp, err := c.send(ctx, method, fullURL, body, ifNoneMatch)
+	if err != nil {
+		return nil, err
+	}
+
+	// Pre-Bearer panels ignore the Authorization header on GET and answer
+	// 422 token required. Retry once with the token in the query string (what
+	// those panels read) and latch the mode so later polls go straight to it.
+	if method != http.MethodGet || legacy || c.token == "" || !isTokenAuthRejection(resp) {
+		return resp, nil
+	}
+	resp.Body.Close()
+
+	fullURL = c.baseURL + path + "?" + c.authQuery(true).Encode()
+	retry, err := c.send(ctx, method, fullURL, body, ifNoneMatch)
+	if err != nil {
+		return nil, err
+	}
+	if retry.StatusCode >= 200 && retry.StatusCode < 400 {
+		c.setLegacyAuth()
+	}
+	return retry, nil
+}
+
+// send performs one HTTP request and accounts it in the API metrics.
+func (c *Client) send(ctx context.Context, method, fullURL string, body []byte, ifNoneMatch string) (*http.Response, error) {
+	var bodyReader io.Reader
+	if body != nil {
 		bodyReader = bytes.NewReader(body)
-	} else {
+	} else if method != http.MethodGet {
 		authOnly := make(map[string]interface{})
 		c.injectAuth(authOnly)
 		merged, _ := json.Marshal(authOnly)
@@ -383,8 +439,8 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	// Primary auth channel: Bearer header keeps the token out of URLs. The
-	// body token stays for panels that read it from JSON; GET requests do not
-	// put the token in the query string (it would land in access logs).
+	// body token stays for panels that read it from JSON; GET requests only
+	// put the token in the query when legacy auth was detected.
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
@@ -392,7 +448,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 		req.Header.Set("If-None-Match", ifNoneMatch)
 	}
 
-	nlog.Core().Debug("panel request", "method", method, "path", path)
+	nlog.Core().Debug("panel request", "method", method, "path", req.URL.Path)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		c.apiFailure.Add(1)
@@ -403,8 +459,26 @@ func (c *Client) doRequest(ctx context.Context, method, path string, body []byte
 	} else {
 		c.apiFailure.Add(1)
 	}
-	nlog.Core().Debug("panel response", "method", method, "path", path, "status", resp.StatusCode)
+	nlog.Core().Debug("panel response", "method", method, "path", req.URL.Path, "status", resp.StatusCode)
 	return resp, nil
+}
+
+// isTokenAuthRejection reports whether resp is a token-authentication failure
+// from a panel that did not see the Authorization header. The body is read and
+// restored so a caller that decides not to retry still sees the full error.
+func isTokenAuthRejection(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity:
+	default:
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if err != nil && len(body) == 0 {
+		return false
+	}
+	return strings.Contains(strings.ToLower(string(body)), "token")
 }
 
 func (c *Client) injectAuth(m map[string]interface{}) {
@@ -415,13 +489,16 @@ func (c *Client) injectAuth(m map[string]interface{}) {
 	}
 }
 
-// authQuery only carries routing ids; the credential goes in the Authorization
-// header so it never appears in proxy/access logs.
-func (c *Client) authQuery() url.Values {
+// authQuery carries routing ids; the credential is added only for panels that
+// need the legacy query-token form (never in URLs for Bearer-capable panels).
+func (c *Client) authQuery(includeToken bool) url.Values {
 	q := url.Values{}
 	q.Set("machine_id", strconv.Itoa(c.machineID))
 	if c.nodeID > 0 {
 		q.Set("node_id", strconv.Itoa(c.nodeID))
+	}
+	if includeToken && c.token != "" {
+		q.Set("token", c.token)
 	}
 	return q
 }

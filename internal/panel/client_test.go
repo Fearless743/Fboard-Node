@@ -154,6 +154,86 @@ func TestClientReportIncludesReportID(t *testing.T) {
 	}
 }
 
+func TestClientLegacyQueryTokenFallback(t *testing.T) {
+	var requests atomic.Int32
+	var sawTokenQuery atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.URL.Query().Get("token") == "tok" {
+			sawTokenQuery.Store(true)
+			_, _ = io.WriteString(w, `{"protocol":"vless","server_port":443}`)
+			return
+		}
+		// Old panel: the Authorization header is ignored entirely.
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_, _ = io.WriteString(w, `{"message":"validation.required","errors":{"token":["validation.required"]}}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(config.PanelConfig{URL: srv.URL, Token: "tok", MachineID: 1}).ForNode(7)
+	cfg, err := c.GetConfig(context.Background())
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if cfg == nil || cfg.Protocol != "vless" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("expected 2 requests (Bearer probe + legacy retry), got %d", got)
+	}
+	if !sawTokenQuery.Load() {
+		t.Fatal("expected the retry to carry ?token=")
+	}
+	if !c.legacyAuth() {
+		t.Fatal("expected legacy query-token auth to be latched")
+	}
+
+	// The latch is shared by per-node clients derived from the same machine.
+	if !c.ForNode(8).legacyAuth() {
+		t.Fatal("expected ForNode to share the legacy-auth latch")
+	}
+
+	// Subsequent polls go straight to the legacy form: one request, token in URL.
+	c.ResetETags()
+	requests.Store(0)
+	sawTokenQuery.Store(false)
+	if _, err := c.GetConfig(context.Background()); err != nil {
+		t.Fatalf("second GetConfig: %v", err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("expected 1 request after latch, got %d", got)
+	}
+	if !sawTokenQuery.Load() {
+		t.Fatal("expected the latched client to send ?token= directly")
+	}
+}
+
+func TestClientBearerAuthKeepsTokenOutOfURL(t *testing.T) {
+	var sawTokenQuery atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("token") != "" {
+			sawTokenQuery.Store(true)
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"protocol":"vless","server_port":443}`)
+	}))
+	defer srv.Close()
+
+	c := NewClient(config.PanelConfig{URL: srv.URL, Token: "tok", MachineID: 1}).ForNode(7)
+	if _, err := c.GetConfig(context.Background()); err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if sawTokenQuery.Load() {
+		t.Fatal("Bearer-capable panels must never receive the token in the URL")
+	}
+	if c.legacyAuth() {
+		t.Fatal("legacy auth must not latch for a Bearer-capable panel")
+	}
+}
+
 func TestClientEndpointUnsupported(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not found", http.StatusNotFound)

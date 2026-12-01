@@ -3,6 +3,7 @@ package panel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -162,8 +163,10 @@ func DeriveWSURL(panelURL, override string) string {
 }
 
 // WSClient connects to the panel's Workerman WS server using native WebSocket.
-// Authentication is sent primarily via the Authorization: Bearer header;
-// the token query parameter is retained only as a fallback for older panels.
+// Authentication is sent primarily via the Authorization: Bearer header.
+// Panels released before Bearer support (Fboard < d0b17ea) only read the token
+// from the query string, so a rejected Bearer handshake is retried once with
+// ?token= and that mode is latched for subsequent reconnects.
 // Per-node events carry node_id.
 type WSClient struct {
 	wsURL    string // base WS URL, e.g. ws://panel.example.com:8076
@@ -177,6 +180,10 @@ type WSClient struct {
 	cfg WSClientConfig
 
 	connected atomic.Bool
+
+	// legacyTokenQuery latches once a panel has accepted the pre-d0b17ea
+	// query-token handshake, so reconnects skip the doomed Bearer-only attempt.
+	legacyTokenQuery atomic.Bool
 
 	// writeCh allows sending messages from outside the connect loop.
 	// It is set in connect() and cleared on disconnect.
@@ -345,15 +352,79 @@ func (w *WSClient) safeConnect(ctx context.Context) (err error) {
 	return w.connect(ctx)
 }
 
+// wsHandshakeError marks a failure during the WebSocket handshake (dial or
+// initial auth), where an old panel that only reads ?token= would reject a
+// Bearer-only request. retryQuery reports whether the query-token retry is
+// worth attempting.
+type wsHandshakeError struct {
+	err        error
+	retryQuery bool
+}
+
+func (e *wsHandshakeError) Error() string { return e.err.Error() }
+func (e *wsHandshakeError) Unwrap() error { return e.err }
+
+// isEarlyClose reports whether err looks like the peer closing the connection
+// during the handshake, which is how a pre-Bearer Workerman panel rejects a
+// request whose token is only in the Authorization header.
+func isEarlyClose(err error) bool {
+	return errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, websocket.ErrBadHandshake)
+}
+
+// connect makes one connection using the auth style the panel last accepted.
+// If a Bearer-only handshake fails and the panel may be an older build, retry
+// once with the token in the query string and latch it on success.
 func (w *WSClient) connect(ctx context.Context) error {
+	legacy := w.legacyTokenQuery.Load()
+	err := w.connectOnce(ctx, legacy)
+	if err == nil {
+		return nil
+	}
+	if legacy || w.token == "" || ctx.Err() != nil {
+		return err
+	}
+
+	var hs *wsHandshakeError
+	if !errors.As(err, &hs) || !hs.retryQuery {
+		return err
+	}
+
+	retryErr := w.connectOnce(ctx, true)
+	if retryErr == nil {
+		return nil
+	}
+	if w.legacyTokenQuery.Load() {
+		// The legacy handshake authenticated; the session failed later, so
+		// surface that error instead of the initial Bearer rejection.
+		return retryErr
+	}
+	nlog.Core().Debug("ws: legacy query-token handshake also failed", "error", retryErr)
+	return err
+}
+
+// latchLegacyAuth remembers that the panel accepted the query-token
+// handshake, so reconnects go straight to that form instead of probing Bearer
+// first (which old panels reject with a closed handshake / 502).
+func (w *WSClient) latchLegacyAuth() {
+	if w.legacyTokenQuery.CompareAndSwap(false, true) {
+		nlog.Core().Info("ws: panel only accepts legacy query-token auth; switched to compatible handshake")
+	}
+}
+
+func (w *WSClient) connectOnce(ctx context.Context, useQueryToken bool) error {
 	u, err := url.Parse(w.wsURL)
 	if err != nil {
 		return fmt.Errorf("parse ws url: %w", err)
 	}
 	q := u.Query()
-	// 凭据只走 Authorization: Bearer 头；machine_id 仅用于路由，不是秘密。
-	// URL 不再携带 token，避免落入代理/面板访问日志。
+	// 凭据优先走 Authorization: Bearer 头；machine_id 仅用于路由，不是秘密。
+	// 旧面板（Fboard < d0b17ea）只认 query token，因此回退时需要显式带上。
 	q.Set("machine_id", strconv.Itoa(w.cfg.MachineID))
+	if useQueryToken && w.token != "" {
+		q.Set("token", w.token)
+	}
 	u.RawQuery = q.Encode()
 
 	nlog.Core().Debug("ws connecting", "host", u.Host, "path", u.Path)
@@ -372,10 +443,16 @@ func (w *WSClient) connect(ctx context.Context) error {
 		if resp != nil {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			resp.Body.Close()
-			return fmt.Errorf("dial: websocket handshake failed (http %s to %s://%s%s, body: %s): %w",
-				resp.Status, u.Scheme, u.Host, u.Path, strings.TrimSpace(string(body)), err)
+			return &wsHandshakeError{
+				err: fmt.Errorf("dial: websocket handshake failed (http %s to %s://%s%s, body: %s): %w",
+					resp.Status, u.Scheme, u.Host, u.Path, strings.TrimSpace(string(body)), err),
+				retryQuery: w.token != "",
+			}
 		}
-		return fmt.Errorf("dial: %w", err)
+		return &wsHandshakeError{
+			err:        fmt.Errorf("dial: %w", err),
+			retryQuery: w.token != "" && isEarlyClose(err),
+		}
 	}
 	defer conn.Close()
 
@@ -404,16 +481,25 @@ func (w *WSClient) connect(ctx context.Context) error {
 		if err := json.Unmarshal(firstMsg.Data, &errData); err != nil {
 			return fmt.Errorf("auth failed (unable to parse error: %v)", err)
 		}
-		return fmt.Errorf("auth failed: %s", errData.Message)
+		return &wsHandshakeError{
+			err:        fmt.Errorf("auth failed: %s", errData.Message),
+			retryQuery: w.token != "",
+		}
 	}
 
 	if firstMsg.Event != "auth.success" {
 		// It might be a data event already (server pushed sync before auth.success)
 		// Process it and continue
+		if useQueryToken {
+			w.latchLegacyAuth()
+		}
 		w.connected.Store(true)
 		w.notifyStatus(true)
 		w.handleMessage(firstMsg)
 	} else {
+		if useQueryToken {
+			w.latchLegacyAuth()
+		}
 		w.connected.Store(true)
 		w.notifyStatus(true)
 		w.emitAuth(firstMsg)

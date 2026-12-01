@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,6 +282,113 @@ func TestWSClient_ReconnectOnDisconnect(t *testing.T) {
 
 	if !ws.IsConnected() {
 		t.Error("expected IsConnected() = true after reconnect")
+	}
+}
+
+func TestWSClient_LegacyQueryTokenFallback(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var attempts atomic.Int32
+	var legacyAttempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		// Old panel (pre-d0b17ea): only the ?token= query authenticates.
+		if r.URL.Query().Get("token") != "tok" {
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		legacyAttempts.Add(1)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if err := conn.WriteJSON(wsMessage{Event: "auth.success"}); err != nil {
+			return
+		}
+		for {
+			var msg wsMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	ws := NewWSClient("ws://"+host, "tok", 1, WSClientConfig{MachineID: 9}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	go ws.Run(ctx)
+
+	deadline := time.After(2 * time.Second)
+	for !ws.IsConnected() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for legacy query-token handshake")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	if !ws.legacyTokenQuery.Load() {
+		t.Fatal("expected legacy query-token auth to be latched")
+	}
+	if got := legacyAttempts.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 legacy handshake, got %d", got)
+	}
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected 2 handshakes (Bearer probe + legacy retry), got %d", got)
+	}
+}
+
+func TestWSClient_BearerAuthKeepsTokenOutOfURL(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+
+	var sawTokenQuery atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("token") != "" {
+			sawTokenQuery.Store(true)
+		}
+		if r.Header.Get("Authorization") != "Bearer tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteJSON(wsMessage{Event: "auth.success"})
+		for {
+			var msg wsMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+	ws := NewWSClient("ws://"+host, "tok", 1, WSClientConfig{MachineID: 9}, func(WSEvent) {}, nil, func() map[string]interface{} { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	go ws.Run(ctx)
+
+	deadline := time.After(1500 * time.Millisecond)
+	for !ws.IsConnected() {
+		select {
+		case <-deadline:
+			t.Fatal("timed out waiting for Bearer handshake")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	if sawTokenQuery.Load() {
+		t.Fatal("Bearer-capable panels must never receive the token in the URL")
+	}
+	if ws.legacyTokenQuery.Load() {
+		t.Fatal("legacy auth must not latch for a Bearer-capable panel")
 	}
 }
 
