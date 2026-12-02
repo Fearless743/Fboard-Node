@@ -167,6 +167,15 @@ func (nl *NodeLog) Error(msg string, args ...any) {
 	logWithColor(slog.LevelError, nl.prefix, msg, args...)
 }
 
+// DebugEnabled reports whether debug-level logging is currently enabled.
+// Hot paths use it to avoid building expensive Debug arguments (e.g.
+// string copies of large WS payloads) that would be discarded anyway.
+func DebugEnabled() bool {
+	logMu.RLock()
+	defer logMu.RUnlock()
+	return logMin <= slog.LevelDebug
+}
+
 // logWithColor writes one line to the configured writer (see Init).
 // Format: HH:MM:SS.mmm LEVEL [prefix] message [key=value ...]
 func logWithColor(level slog.Level, prefix, msg string, args ...any) {

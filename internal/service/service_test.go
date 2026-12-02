@@ -437,6 +437,58 @@ func (stubSource) Poll(context.Context) (controlplane.Snapshot, error) {
 func (stubSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
 func (stubSource) SupportsPolling() bool            { return false }
 
+// countingSource counts Poll calls so tests can assert the WS-healthy poll
+// skip (REST polling is redundant while the panel pushes deltas over WS).
+type countingSource struct{ polls int }
+
+func (c *countingSource) Initial(context.Context, func() map[string]interface{}, chan<- controlplane.Event, chan<- controlplane.StatusChange) (controlplane.Bootstrap, error) {
+	return controlplane.Bootstrap{}, nil
+}
+func (c *countingSource) Poll(context.Context) (controlplane.Snapshot, error) {
+	c.polls++
+	return controlplane.Snapshot{}, nil
+}
+func (c *countingSource) Metrics() controlplane.APIMetrics { return controlplane.APIMetrics{} }
+func (c *countingSource) SupportsPolling() bool            { return true }
+
+// connectedPush is a PushClient that always reports a healthy WS.
+type connectedPush struct{}
+
+func (connectedPush) Run(context.Context)                         {}
+func (connectedPush) IsConnected() bool                           { return true }
+func (connectedPush) SendDeviceReport(map[int][]string)           {}
+func (connectedPush) SendReport(controlplane.ReportPayload) error { return nil }
+func (connectedPush) RequestFullSync()                            {}
+func (connectedPush) SendOpAck(string, string, string)            {}
+
+func TestStartPollSkippedWhileWSConnected(t *testing.T) {
+	src := &countingSource{}
+	s := newTestService(&fakeKernel{})
+	s.source = src
+	s.wsClient = connectedPush{}
+	s.pollCh = make(chan pollResult, 1)
+
+	// WS healthy: the REST baseline poll must not run at all.
+	s.startPoll(context.Background())
+	if src.polls != 0 {
+		t.Fatalf("poll ran %d times while WS is connected, want 0", src.polls)
+	}
+
+	// WS down: REST polling resumes as the change-reporting baseline.
+	s.wsClient = nil
+	s.startPoll(context.Background())
+	// The poll runs on a goroutine; drain its result to synchronize
+	// before asserting the call count.
+	select {
+	case <-s.pollCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("poll did not complete after WS disconnect")
+	}
+	if src.polls != 1 {
+		t.Fatalf("poll did not resume after WS disconnect, polls=%d want 1", src.polls)
+	}
+}
+
 // TestPushReportSyncDoesNotBlockShutdown guards the shutdown budget.
 //
 // The final report is best-effort: the panel HTTP client allows 30s per

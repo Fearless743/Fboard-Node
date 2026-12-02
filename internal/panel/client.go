@@ -286,14 +286,17 @@ func (c *Client) Report(ctx context.Context, report NodeReport) error {
 	if report.ReportID != "" {
 		payload["report_id"] = report.ReportID
 	}
+	// int-keyed maps marshal to the same JSON objects as the string-keyed
+	// copies (encoding/json stringifies integer keys), so skip the per-user
+	// strconv allocations on large user sets.
 	if len(report.Traffic) > 0 {
-		payload["traffic"] = int64TrafficMap(report.Traffic)
+		payload["traffic"] = report.Traffic
 	}
 	if len(report.Alive) > 0 {
-		payload["alive"] = intStringSliceMap(report.Alive)
+		payload["alive"] = report.Alive
 	}
 	// Always include online (even empty) so stale ONLINE_USER counters clear.
-	payload["online"] = intIntMap(report.Online)
+	payload["online"] = report.Online
 	payload["status"] = map[string]interface{}{
 		"cpu":  report.CPU,
 		"mem":  map[string]interface{}{"total": report.Mem[0], "used": report.Mem[1]},
@@ -519,28 +522,4 @@ func readBody(resp *http.Response) ([]byte, error) {
 func bodyHash(body []byte) string {
 	sum := sha256.Sum256(body)
 	return hex.EncodeToString(sum[:])
-}
-
-func int64TrafficMap(in map[int][2]int64) map[string][2]int64 {
-	out := make(map[string][2]int64, len(in))
-	for uid, d := range in {
-		out[strconv.Itoa(uid)] = d
-	}
-	return out
-}
-
-func intStringSliceMap(in map[int][]string) map[string][]string {
-	out := make(map[string][]string, len(in))
-	for uid, ips := range in {
-		out[strconv.Itoa(uid)] = ips
-	}
-	return out
-}
-
-func intIntMap(in map[int]int) map[string]int {
-	out := make(map[string]int, len(in))
-	for uid, count := range in {
-		out[strconv.Itoa(uid)] = count
-	}
-	return out
 }

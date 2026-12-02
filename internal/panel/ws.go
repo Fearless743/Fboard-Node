@@ -472,7 +472,7 @@ func (w *WSClient) connectOnce(ctx context.Context, useQueryToken bool) error {
 	if err := conn.ReadJSON(&firstMsg); err != nil {
 		return fmt.Errorf("read auth response: %w", err)
 	}
-	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "data", string(firstMsg.Data))
+	nlog.Core().Debug("ws recv", "event", firstMsg.Event, "bytes", len(firstMsg.Data))
 
 	if firstMsg.Event == "error" {
 		var errData struct {
@@ -614,7 +614,11 @@ func (w *WSClient) connectOnce(ctx context.Context, useQueryToken bool) error {
 
 		case msg := <-writeCh:
 			// Perform the actual network write asynchronously in this loop.
-			nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			// Guard the payload copy: node.status grows with the user set and
+			// string(msg.Data) would allocate it even when Debug is filtered.
+			if nlog.DebugEnabled() {
+				nlog.Core().Debug("ws send", "event", msg.Event, "data", string(msg.Data))
+			}
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if err := conn.WriteJSON(msg); err != nil {
 				return fmt.Errorf("write: %w", err)
@@ -692,8 +696,15 @@ func (w *WSClient) handleDataEvent(msg wsMessage) {
 	var event WSEvent
 	event.Type = msg.Event
 
-	// Helper to unmarshal and decode with weak Typing
+	// Helper to unmarshal and decode with weak Typing. Strict JSON decoding
+	// runs first: it is several times faster than the two-pass mapstructure
+	// path and handles every well-formed panel payload. The weak decoder is
+	// only the fallback for legacy panels that send loosely-typed values
+	// (numbers as strings, etc.).
 	decodeData := func(data []byte, target interface{}) error {
+		if err := json.Unmarshal(data, target); err == nil {
+			return nil
+		}
 		var raw map[string]interface{}
 		if err := json.Unmarshal(data, &raw); err != nil {
 			return err

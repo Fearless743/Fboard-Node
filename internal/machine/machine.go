@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -922,10 +921,13 @@ func (p *machineNodePush) SendReport(payload controlplane.ReportPayload) error {
 	if p.ws == nil || !p.ws.IsConnected() {
 		return fmt.Errorf("ws not connected")
 	}
+	// The int-keyed maps marshal to exactly the same JSON objects as the old
+	// string-keyed copies (encoding/json stringifies integer keys), so skip
+	// the per-user strconv allocations on large user sets.
 	data := map[string]interface{}{
-		"traffic": strMapTraffic(payload.Traffic),
-		"alive":   strMapAlive(payload.Alive),
-		"online":  strMapOnline(payload.Online),
+		"traffic": payload.Traffic,
+		"alive":   payload.Alive,
+		"online":  payload.Online,
 		"status": map[string]interface{}{
 			"cpu":  payload.CPU,
 			"mem":  map[string]interface{}{"total": payload.Mem[0], "used": payload.Mem[1]},
@@ -936,30 +938,6 @@ func (p *machineNodePush) SendReport(payload controlplane.ReportPayload) error {
 	}
 	p.ws.SendNodeStatus(p.nodeID, data)
 	return nil
-}
-
-func strMapTraffic(in map[int][2]int64) map[string][2]int64 {
-	out := make(map[string][2]int64, len(in))
-	for uid, d := range in {
-		out[strconv.Itoa(uid)] = d
-	}
-	return out
-}
-
-func strMapAlive(in map[int][]string) map[string][]string {
-	out := make(map[string][]string, len(in))
-	for uid, ips := range in {
-		out[strconv.Itoa(uid)] = ips
-	}
-	return out
-}
-
-func strMapOnline(in map[int]int) map[string]int {
-	out := make(map[string]int, len(in))
-	for uid, c := range in {
-		out[strconv.Itoa(uid)] = c
-	}
-	return out
 }
 
 // RequestFullSync asks the panel to re-push sync.config + sync.users for this node.

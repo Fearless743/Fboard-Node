@@ -527,6 +527,69 @@ func TestWSClient_EmptyUsersFullSyncIsDelivered(t *testing.T) {
 	}
 }
 
+// TestWSClient_WeaklyTypedPayloadFallback verifies that legacy panels sending
+// loosely-typed values (numbers as strings) still decode: strict JSON decoding
+// fails on them and the weak mapstructure decoder takes over.
+func TestWSClient_WeaklyTypedPayloadFallback(t *testing.T) {
+	// server_port and device_limit arrive as JSON strings — strict decoding
+	// of syncConfigPayload/syncUsersPayload would fail on these.
+	raw := []byte(`{"config":{"protocol":"vless","server_port":"443"},"timestamp":1,"node_id":7}`)
+	events := []wsMessage{
+		{Event: WSEventSyncConfig, Data: raw},
+	}
+	server := fakeWSServer(t, events)
+	defer server.Close()
+
+	host := strings.TrimPrefix(server.URL, "http://")
+
+	var mu sync.Mutex
+	var received []WSEvent
+
+	ws := NewWSClient("ws://"+host, "test-token", 1, WSClientConfig{MachineID: 9}, func(event WSEvent) {
+		mu.Lock()
+		received = append(received, event)
+		mu.Unlock()
+	}, nil, func() map[string]interface{} { return nil })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	go ws.Run(ctx)
+
+	deadline := time.After(1500 * time.Millisecond)
+	for {
+		mu.Lock()
+		n := len(received)
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for weak payload event, got %d", n)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(received) != 1 {
+		t.Fatalf("expected 1 event, got %d", len(received))
+	}
+	if received[0].Config == nil {
+		t.Fatal("weakly-typed config payload was dropped")
+	}
+	if received[0].Config.Protocol != "vless" {
+		t.Errorf("protocol = %q, want vless", received[0].Config.Protocol)
+	}
+	if received[0].Config.ServerPort != 443 {
+		t.Errorf("server_port = %d, want 443 (string must be coerced)", received[0].Config.ServerPort)
+	}
+	if received[0].NodeID != 7 {
+		t.Errorf("node_id = %d, want 7", received[0].NodeID)
+	}
+}
+
 // TestWSClient_PanickingHandlerReconnects ensures a panic raised while
 // handling one panel's message cannot crash the node process (which would
 // stop the nodes of every other panel instance). The client must drop that

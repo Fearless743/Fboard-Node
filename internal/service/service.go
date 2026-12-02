@@ -339,6 +339,15 @@ func (s *Service) startPoll(ctx context.Context) {
 	if !s.source.SupportsPolling() {
 		return
 	}
+	// WS is the mutation path while it is healthy: the panel pushes
+	// sync.config / sync.users deltas and re-pushes a full sync on every
+	// (re)connect. Polling the REST baseline on top only burns CPU and JSON
+	// parsing per node (proportional to the user set), so it is skipped.
+	// The poll resumes automatically when WS drops — REST then becomes the
+	// baseline again until the panel re-pushes a full sync.
+	if s.wsConnected() {
+		return
+	}
 	if !s.pollActive.CompareAndSwap(false, true) {
 		return
 	}

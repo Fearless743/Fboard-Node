@@ -133,10 +133,8 @@ func (t *Tracker) Process(
 	// Compare set membership, not only lengths — otherwise replacing 1.1.1.1
 	// with 2.2.2.2 (same count) never flushes and the panel keeps stale devices.
 	prev := t.live.Load()
-	online := make(map[int]int, len(kernelAliveIPs))
 	changed := len(kernelAliveIPs) != len(prev.aliveIPs)
 	for uid, ips := range kernelAliveIPs {
-		online[uid] = len(ips)
 		if changed {
 			continue
 		}
@@ -156,18 +154,24 @@ func (t *Tracker) Process(
 		t.aliveIPsDirty.Store(true)
 	}
 
-	// Reuse previous traffic snapshot when pending is empty to avoid a
-	// map allocation every track tick (default 10s).
-	var trafficSnap map[int][2]int64
-	if len(t.pendingTraffic) == 0 {
-		if len(prev.traffic) == 0 {
-			trafficSnap = prev.traffic
-		} else {
-			trafficSnap = make(map[int][2]int64)
+	// Reuse the previous online map when the alive-IP set is unchanged: the
+	// snapshot is immutable, so sharing the map is race-free and saves one
+	// allocation per tick (idle nodes publish every track interval).
+	var online map[int]int
+	if changed {
+		online = make(map[int]int, len(kernelAliveIPs))
+		for uid, ips := range kernelAliveIPs {
+			online[uid] = len(ips)
 		}
 	} else {
-		trafficSnap = copyTrafficMap(t.pendingTraffic)
+		online = prev.online
 	}
+
+	// snapshot.traffic has no readers (FlushTraffic drains pendingTraffic
+	// under mu), so publish the previous pointer instead of copying the
+	// pending map on every tick — an O(active-users) allocation churn under
+	// load that nothing ever observes.
+	trafficSnap := prev.traffic
 
 	// Publish new snapshot (readers will see this atomically).
 	t.live.Store(&snapshot{
@@ -346,13 +350,4 @@ func (t *Tracker) InboundSpeed() int64 {
 // Lock-free: reads from live snapshot.
 func (t *Tracker) OutboundSpeed() int64 {
 	return t.live.Load().outSpeed / 10
-}
-
-// copyTrafficMap creates a shallow copy of the traffic map.
-func copyTrafficMap(src map[int][2]int64) map[int][2]int64 {
-	dst := make(map[int][2]int64, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }

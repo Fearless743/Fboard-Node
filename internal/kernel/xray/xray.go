@@ -264,22 +264,27 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	ld := x.limitDispatcher
 	x.mu.Unlock()
 
-	// No active connections means no stats counter can advance. Skip the
-	// expensive counter reads (GetCounter/Set(0)) but still return a snapshot
-	// of cumulative traffic: tracker.Process uses it to keep lastSeen intact.
+	// No active connections means no stats counter can advance and no alive
+	// IP can exist. Skip both the expensive counter reads (GetCounter/Set(0))
+	// and the dispatcher state snapshot, but still return a copy of the
+	// cumulative traffic: tracker.Process uses it to keep lastSeen intact.
 	// Returning nil here would make its periodic purge drop every user and
 	// cause a one-time duplicate of all historical traffic on reconnect.
+	// A connection racing in right now is simply observed on the next tick
+	// (alive IPs are advisory reporting data; device limits are enforced at
+	// dispatch, so this has no admission-control impact).
+	if ld != nil && ld.connCount.Load() == 0 {
+		x.mu.Lock()
+		traffic = make(map[int][2]int64, len(x.cumTraffic))
+		for uid, cum := range x.cumTraffic {
+			traffic[uid] = cum
+		}
+		x.mu.Unlock()
+		return traffic, nil, 0, nil
+	}
+
 	if ld != nil {
 		aliveIPs, connCount = ld.GetConnectionState()
-		if connCount == 0 {
-			x.mu.Lock()
-			traffic = make(map[int][2]int64, len(x.cumTraffic))
-			for uid, cum := range x.cumTraffic {
-				traffic[uid] = cum
-			}
-			x.mu.Unlock()
-			return traffic, aliveIPs, 0, nil
-		}
 	}
 
 	x.mu.Lock()
