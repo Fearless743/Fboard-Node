@@ -125,11 +125,33 @@ func runPrivileged(name string, args ...string) error {
 	return fmt.Errorf("%s requires root privileges; run as root or install sudo", name)
 }
 
+// cleanStaleOpenRCState removes a stale pidfile left by a crashed daemon and
+// resets OpenRC bookkeeping so the next start is not rejected with
+// "service is already started".
+//
+// OpenRC checks the pidfile on `rc-service start`: if the file exists it
+// assumes the service is running and skips the start. A crashed process
+// leaves the pidfile behind, so the daemon can never be restarted without
+// manual intervention.
+func cleanStaleOpenRCState() {
+	if initSystem() != "openrc" {
+		return
+	}
+	pid := readPIDFile(openrcPidFile)
+	if pid > 0 && !processAlive(pid) {
+		_ = os.Remove(openrcPidFile)
+		_ = runCommand("rc-service", managerServiceName(), "zap")
+	}
+}
+
 // serviceCtl runs start|stop|restart|status via the detected init system.
 func serviceCtl(verb string, rest ...string) error {
 	name := managerServiceName()
 	switch initSystem() {
 	case "openrc":
+		if verb == "start" || verb == "restart" {
+			cleanStaleOpenRCState()
+		}
 		return runPrivileged("rc-service", append([]string{name, verb}, rest...)...)
 	case "rc":
 		return runPrivileged("service", append([]string{name, verb}, rest...)...)
@@ -170,6 +192,7 @@ func serviceRestartNoSudo() error {
 	name := managerServiceName()
 	switch initSystem() {
 	case "openrc":
+		cleanStaleOpenRCState()
 		return runCommand("rc-service", name, "restart")
 	case "rc":
 		return runCommand("service", name, "restart")
