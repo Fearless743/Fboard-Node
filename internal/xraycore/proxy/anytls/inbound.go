@@ -120,11 +120,17 @@ func (s *Server) Process(ctx context.Context, network xnet.Network, conn stat.Co
 	// 从而正确递减 dispatcher 的 IP refcount，防止在线人数虚高。
 	defer func() {
 		smu.Lock()
-		for sid := range streams {
+		// 先收集再清空：直接清空后遍历 streams 将是空循环，
+		// closeTrackingWriter.onClose() 不会触发，refcount 泄漏。
+		leftover := make([]*stream, 0, len(streams))
+		for sid, st := range streams {
 			delete(streams, sid)
+			leftover = append(leftover, st)
 		}
 		smu.Unlock()
-		for _, st := range streams {
+		// 锁外关闭：Close 可能与 pumpDownlink 的 defer 抢 smu，
+		// 且 onClose 内部会回调 dispatcher。
+		for _, st := range leftover {
 			if st != nil && st.link != nil {
 				common.Close(st.link.Writer)
 				common.Close(st.link.Reader)
