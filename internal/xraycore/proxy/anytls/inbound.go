@@ -26,6 +26,12 @@ import (
 
 // 常量定义在 frame.go 中
 
+// anytlsIdleReadTimeout 是 anytls 入站连接的空闲读超时。
+// 协议兼容：不改变 anytls 帧格式与心跳语义，标准客户端会按协议发送
+// cmdHeartRequest（收到任意帧都会刷新 deadline）；只有失联的半开连接
+// （无 FIN/RST、无心跳）会在超时后被关闭，从而释放 stream 与设备计数。
+const anytlsIdleReadTimeout = 300 * time.Second
+
 type Server struct {
 	policyManager policy.Manager
 	// lock-free read via atomic snapshot; writers use wmu and COW
@@ -103,7 +109,7 @@ func (s *Server) Process(ctx context.Context, network xnet.Network, conn stat.Co
 			return errors.New("anytls: read padding0").Base(err)
 		}
 	}
-	_ = conn.SetReadDeadline(time.Time{})
+	_ = conn.SetReadDeadline(time.Now().Add(anytlsIdleReadTimeout))
 
 	inb := session.InboundFromContext(ctx)
 	inb.Name = protocolName
@@ -208,6 +214,8 @@ func (s *Server) Process(ctx context.Context, network xnet.Network, conn stat.Co
 	}
 
 	for {
+		// 每帧刷新读 deadline：客户端断网后服务端不会无限阻塞在 read 上。
+		_ = conn.SetReadDeadline(time.Now().Add(anytlsIdleReadTimeout))
 		cmd, sid, body, err := fr.read()
 		if err != nil {
 			return err

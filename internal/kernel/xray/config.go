@@ -1509,7 +1509,32 @@ func buildAnyTLS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.T
 		nc.TLS = 1
 		applyStreamSettings(base, nc, tc)
 	}
+	// 为 anytls 监听启用 TCP keepalive（协议兼容：只影响本地连接保活，
+	// 不改变 anytls 帧格式）。system_listener 默认禁用 keepalive，客户端
+	// 异常断线（无 FIN/RST）时半开连接会长期残留并计入在线设备数；这里
+	// 补默认值，面板显式配置时保留原值。
+	ensureAnyTLSKeepAlive(base)
 	return base
+}
+
+// ensureAnyTLSKeepAlive 给 anytls inbound 的 sockopt 补 TCP keepalive 默认值。
+// 与协议内容无关：只影响服务端监听 socket 对已 accept 连接的保活探测。
+func ensureAnyTLSKeepAlive(base M) {
+	ss, ok := base["streamSettings"].(M)
+	if !ok || ss == nil {
+		return
+	}
+	sockopt, _ := ss["sockopt"].(M)
+	if sockopt == nil {
+		sockopt = M{}
+		ss["sockopt"] = sockopt
+	}
+	if _, exists := sockopt["tcpKeepAliveIdle"]; !exists {
+		sockopt["tcpKeepAliveIdle"] = 60
+	}
+	if _, exists := sockopt["tcpKeepAliveInterval"]; !exists {
+		sockopt["tcpKeepAliveInterval"] = 15
+	}
 }
 
 func buildSnell(base M, nc *model.NodeSpec, users []model.UserSpec) M {

@@ -10,7 +10,6 @@ import (
 	"github.com/fearless743/fboard-node/internal/xraycore/common/buf"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/errors"
 	"github.com/fearless743/fboard-node/internal/xraycore/features/routing"
-	"github.com/fearless743/fboard-node/internal/xraycore/transport"
 )
 
 func (s *Server) handleSYN(ctx context.Context, sid uint32, body []byte, streams *map[uint32]*stream, smu *sync.Mutex, dispatcher routing.Dispatcher, sendFrame func(byte, uint32, []byte) error) error {
@@ -73,7 +72,8 @@ func (s *Server) handleSYN(ctx context.Context, sid uint32, body []byte, streams
 		return nil
 	}
 	smu.Lock()
-	(*streams)[sid] = &stream{link: l}
+	st := &stream{link: l}
+	(*streams)[sid] = st
 	smu.Unlock()
 	if err := sendFrame(cmdSYNACK, sid, nil); err != nil {
 		errors.LogWarning(ctx, "anytls: failed to send SYNACK, streamId=", sid, " err=", err)
@@ -81,7 +81,7 @@ func (s *Server) handleSYN(ctx context.Context, sid uint32, body []byte, streams
 	}
 
 	// start downlink pump for this stream
-	go s.pumpDownlink(ctx, sid, l, streams, smu, sendFrame)
+	go s.pumpDownlink(ctx, sid, st, streams, smu, sendFrame)
 	return nil
 }
 
@@ -161,7 +161,8 @@ func (s *Server) handleLazyConnect(ctx context.Context, sid uint32, body []byte,
 		return nil
 	}
 	smu.Lock()
-	(*streams)[sid] = &stream{link: l}
+	st := &stream{link: l}
+	(*streams)[sid] = st
 	smu.Unlock()
 
 	// Send SYNACK
@@ -179,7 +180,7 @@ func (s *Server) handleLazyConnect(ctx context.Context, sid uint32, body []byte,
 	}
 
 	// Start downlink pump
-	go s.pumpDownlink(ctx, sid, l, streams, smu, sendFrame)
+	go s.pumpDownlink(ctx, sid, st, streams, smu, sendFrame)
 	return nil
 }
 
@@ -271,7 +272,7 @@ func (s *Server) handleUDPStream(ctx context.Context, sid uint32, body []byte, s
 		st.isConnect = isConnect
 
 		// Start UDP relay goroutine (downlink: UDP -> TCP stream)
-		go s.pumpDownlink(ctx, sid, link, streams, smu, sendFrame)
+		go s.pumpDownlink(ctx, sid, st, streams, smu, sendFrame)
 
 		// Forward all available UDP payload data
 		// Note: UDP packets may be split across multiple ANYTLS frames
@@ -307,15 +308,20 @@ func (s *Server) handleUDPStream(ctx context.Context, sid uint32, body []byte, s
 	return nil
 }
 
-func (s *Server) pumpDownlink(ctx context.Context, sid uint32, link *transport.Link, streams *map[uint32]*stream, smu *sync.Mutex, sendFrame func(byte, uint32, []byte) error) {
+func (s *Server) pumpDownlink(ctx context.Context, sid uint32, st *stream, streams *map[uint32]*stream, smu *sync.Mutex, sendFrame func(byte, uint32, []byte) error) {
+	link := st.link
 	defer func() {
 		smu.Lock()
-		st := (*streams)[sid]
-		delete(*streams, sid)
+		// 只删除仍属于当前 stream 的 map 项，避免误删同 sid 的新 stream。
+		if cur, ok := (*streams)[sid]; ok && cur == st {
+			delete(*streams, sid)
+		}
 		smu.Unlock()
-		if st != nil && st.link != nil {
-			common.Close(st.link.Writer)
-			common.Close(st.link.Reader)
+		// 直接关闭传入的 link：即使 map 已被 Process defer 清空，
+		// closeTrackingWriter.onClose() 也一定会触发，refcount 不会泄漏。
+		if link != nil {
+			common.Close(link.Writer)
+			common.Close(link.Reader)
 		}
 		_ = sendFrame(cmdFIN, sid, nil)
 	}()

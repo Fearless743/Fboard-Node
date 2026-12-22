@@ -1503,3 +1503,39 @@ func TestOutboundConfigToXray_PanelJSON(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildConfig_AnyTLSKeepAlive(t *testing.T) {
+	nc := testNodeSpec(&panel.NodeConfig{
+		Protocol:            "anytls",
+		ServerPort:          65520,
+		AcceptProxyProtocol: true,
+	})
+	cfg := buildConfig(config.KernelConfig{TCPFastOpen: "off"}, nc, testUsers, kernel.TLSCert{})
+	inbound := cfg["inbounds"].([]M)[0]
+	ss, ok := inbound["streamSettings"].(M)
+	if !ok {
+		t.Fatalf("streamSettings missing: %v", inbound)
+	}
+	sockopt, ok := ss["sockopt"].(M)
+	if !ok {
+		t.Fatalf("sockopt missing: %v", ss)
+	}
+	if sockopt["tcpKeepAliveIdle"] != 60 || sockopt["tcpKeepAliveInterval"] != 15 {
+		t.Fatalf("anytls keepalive defaults missing: %v", sockopt)
+	}
+	if sockopt["acceptProxyProtocol"] != true {
+		t.Fatalf("acceptProxyProtocol was dropped: %v", sockopt)
+	}
+}
+
+func TestEnsureAnyTLSKeepAlivePreservesExplicitValues(t *testing.T) {
+	base := M{"streamSettings": M{"sockopt": M{
+		"tcpKeepAliveIdle":     120,
+		"tcpKeepAliveInterval": 30,
+	}}}
+	ensureAnyTLSKeepAlive(base)
+	sockopt := base["streamSettings"].(M)["sockopt"].(M)
+	if sockopt["tcpKeepAliveIdle"] != 120 || sockopt["tcpKeepAliveInterval"] != 30 {
+		t.Fatalf("explicit keepalive values overwritten: %v", sockopt)
+	}
+}
