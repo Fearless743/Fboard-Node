@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package xray.transport.internet.faketcp;
+option go_package = "github.com/fearless743/fboard-node/internal/xraycore/transport/internet/faketcp";
+
+// Config carries the raw JSON settings for the FakeTCP+KCP transport.
+// The JSON object is the same schema as kcp-over-tcp's YAML config
+// (psk, cipher, tls, kcp, ...), parsed into kcpcfg.Config by the transport.
+message Config {
+  string settings_json = 1;
+}

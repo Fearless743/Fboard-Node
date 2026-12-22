@@ -907,6 +907,20 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	}
 	ss["network"] = network
 
+	isFakeTCP := false
+	switch network {
+	case "faketcp", "kcp-over-tcp", "kcp_over_tcp":
+		ss["network"] = "faketcp"
+		isFakeTCP = true
+		ftSettings := M{}
+		if nc.NetworkSettings != nil {
+			for k, v := range nc.NetworkSettings {
+				ftSettings[k] = v
+			}
+		}
+		ss["faketcpSettings"] = ftSettings
+	}
+
 	switch network {
 	case "ws":
 		wsSettings := M{}
@@ -1019,7 +1033,14 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 	}
 
 	// TLS
-	if nc.TLS == 1 {
+	if isFakeTCP && nc.TLS != 0 {
+		// FakeTCP+KCP already performs its own TLS 1.3 camouflage and AEAD;
+		// do not stack xray TLS/REALITY on top of it.
+		nlog.Core().Warn("faketcp transport ignores node TLS setting (transport has built-in TLS camouflage)",
+			"protocol", nc.Protocol,
+			"tls", nc.TLS)
+	}
+	if nc.TLS == 1 && !isFakeTCP {
 		if !tc.HasCert() {
 			// No certificate material on this node (e.g. cert_mode=none behind
 			// Cloudflare or another TLS-terminating reverse proxy): leave the
@@ -1073,7 +1094,7 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
 			ss["security"] = "tls"
 			ss["tlsSettings"] = tlsSettings
 		}
-	} else if nc.TLS == 2 {
+	} else if nc.TLS == 2 && !isFakeTCP {
 		ss["security"] = "reality"
 		ss["realitySettings"] = buildRealitySettings(nc)
 	}

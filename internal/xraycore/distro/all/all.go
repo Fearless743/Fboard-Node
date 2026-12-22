@@ -33,6 +33,7 @@ import (
 	_ "github.com/fearless743/fboard-node/internal/xraycore/proxy/vmess/inbound"
 	_ "github.com/fearless743/fboard-node/internal/xraycore/proxy/vmess/outbound"
 	_ "github.com/fearless743/fboard-node/internal/xraycore/proxy/wireguard"
+	_ "github.com/fearless743/fboard-node/internal/xraycore/transport/internet/faketcp"
 	_ "github.com/fearless743/fboard-node/internal/xraycore/transport/internet/grpc"
 	_ "github.com/fearless743/fboard-node/internal/xraycore/transport/internet/headers/http"
 	_ "github.com/fearless743/fboard-node/internal/xraycore/transport/internet/headers/noop"

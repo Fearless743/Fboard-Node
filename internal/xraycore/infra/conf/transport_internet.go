@@ -1042,6 +1042,8 @@ func (p TransportProtocol) Build() (string, error) {
 		return "shadowquic", nil
 	case "masque":
 		return "masque", nil
+	case "faketcp", "kcp-over-tcp", "kcp_over_tcp":
+		return "faketcp", nil
 	default:
 		return "", errors.New("Config: unknown transport protocol: ", p)
 	}
@@ -1337,6 +1339,7 @@ type StreamConfig struct {
 	MieruSettings       *MieruTransportConfig `json:"mieruSettings"`
 	ShadowQUICSettings  *ShadowQUICConfig     `json:"shadowquicSettings"`
 	MasqueSettings      *MasqueConfig         `json:"masqueSettings"`
+	FakeTCPSettings     *FakeTCPConfig        `json:"faketcpSettings"`
 	SocketSettings      *SocketConfig         `json:"sockopt"`
 }
 
@@ -1505,6 +1508,16 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
 		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
 			ProtocolName: "masque",
 			Settings:     serial.ToTypedMessage(mq),
+		})
+	}
+	if c.FakeTCPSettings != nil {
+		ft, err := c.FakeTCPSettings.Build()
+		if err != nil {
+			return nil, errors.New("Failed to build FakeTCP config.").Base(err)
+		}
+		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
+			ProtocolName: "faketcp",
+			Settings:     serial.ToTypedMessage(ft),
 		})
 	}
 	if c.SocketSettings != nil {
