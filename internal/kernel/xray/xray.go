@@ -240,7 +240,10 @@ func (x *Xray) Stop() {
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}
-	closeOld(inst, ld)
+	// Shut the old instance down synchronously so transport resources (raw
+	// sockets, firewall rules, listeners) are released before Stop returns and
+	// the process exits.
+	closeOldSync(inst, ld)
 }
 
 func (x *Xray) IsRunning() bool { return x.running.Load() }
@@ -888,29 +891,37 @@ func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
 		return
 	}
 	go func() {
-		// Never let a recycle failure (or a panic in xray teardown) crash the
-		// process: other panel instances' kernels keep running here.
-		defer func() {
-			if r := recover(); r != nil {
-				nlog.Core().Error("xray: old instance recycle panicked",
-					"panic", fmt.Sprint(r),
-					"stack", string(debug.Stack()),
-				)
-			}
-		}()
 		// 1. Drain connections gracefully (best effort, e.g. 5 minutes)
 		// We use a much longer timeout here than the default Stop() because
 		// it's running in background and doesn't block new user connections.
 		if ld != nil {
 			drainConns(ld, 5*time.Minute)
 		}
-		// 2. Hard close
-		inst.Close()
-		if ld != nil {
-			ld.ResetConns()
-		}
-		nlog.Core().Debug("xray: old instance recycled")
+		closeOldSync(inst, ld)
 	}()
+}
+
+// closeOldSync closes an old instance in the calling goroutine. Used by Stop
+// so listeners and transport cleanup finish before the process exits.
+func closeOldSync(inst *xrayCore.Instance, ld *LimitDispatcher) {
+	if inst == nil {
+		return
+	}
+	// Never let a recycle failure (or a panic in xray teardown) crash the
+	// process: other panel instances' kernels keep running here.
+	defer func() {
+		if r := recover(); r != nil {
+			nlog.Core().Error("xray: old instance recycle panicked",
+				"panic", fmt.Sprint(r),
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+	inst.Close()
+	if ld != nil {
+		ld.ResetConns()
+	}
+	nlog.Core().Debug("xray: old instance recycled")
 }
 
 // drainConns waits up to timeout for the dispatcher's active connections to
