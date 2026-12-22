@@ -3,6 +3,9 @@
 /xboard-node-linux-*
 /fboard-node
 /fboard-node-linux-*
+/fboard-node-freebsd-*
+/fbctl-linux-*
+/fbctl-freebsd-*
 /fbctl
 /xbctl
 *.exe
