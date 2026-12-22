@@ -57,11 +57,9 @@ const deviceLimitGracePercent = 30
 
 // LimitDispatcher wraps xray's DefaultDispatcher to enforce per-user
 // admission checks before a request is dispatched into xray-core.
-//
-// It intentionally does NOT mutate transport.Link.Reader/Writer. Xray's
-// mux/XUDP close path requires the original concrete *pipe.Reader to remain
-// intact, so the dispatcher is limited to gate-keeping and safe connection
-// lifecycle bookkeeping.
+// It wraps link.Writer only with a lifecycle observer; link.Reader is kept
+// untouched for xray mux/XUDP close-path compatibility. Active links are
+// registered per user so removal can interrupt established connections.
 type LimitDispatcher struct {
 	inner     interface{}        // original DefaultDispatcher (Feature + Dispatcher)
 	innerDisp routing.Dispatcher // same object, typed as Dispatcher
@@ -71,17 +69,56 @@ type LimitDispatcher struct {
 	mu           sync.RWMutex
 	limitedIPs   map[string]map[string]int // email → sourceIP → local refcount
 	deviceLimits map[string]int            // email → max devices (configured)
-	emailToUID   map[string]int            // email → panel user ID
+	emailToUID   map[string]int            // email or uuid → panel user ID
 	// globalIPs holds remote (other-node) source IPs reported by the panel via
 	// sync.devices. They count toward the hard cap but are never refcounted
 	// locally, so delConn cannot erase them.
 	globalIPs map[string]map[string]struct{} // email → set of remote IPs
+
+	// links tracks active transport links keyed by stats email ("user@<id>").
+	// Protected by mu. Used by CloseUserConnections* to interrupt established
+	// connections when the panel removes/rotates a user.
+	links map[string]map[*trackedLink]struct{}
 
 	// unlimitedIPs: users without device limit — sync.Map for lock-free access.
 	// Each entry is *ipCounter{ips sync.Map}.
 	unlimitedIPs sync.Map // email → *ipCounter
 
 	connCount atomic.Int64 // total active connections tracked by dispatcher
+}
+
+// trackedLink owns lifecycle bookkeeping for one dispatched transport link.
+// The writer wrapper and CloseUserConnections may race to close it; atomic
+// closed ensures device/IP state and connCount are released exactly once.
+type trackedLink struct {
+	dispatcher *LimitDispatcher
+	email      string
+	sourceIP   string
+	isTCP      bool
+	reader     buf.Reader
+	writer     buf.Writer
+	closed     atomic.Bool
+}
+
+func (t *trackedLink) onClose() { t.release(false) }
+
+// interrupt breaks both directions of the link. Closing only the writer can
+// leave a goroutine blocked on the reader; interrupting both releases it.
+func (t *trackedLink) interrupt() { t.release(true) }
+
+func (t *trackedLink) release(interrupt bool) {
+	if !t.closed.CompareAndSwap(false, true) {
+		return
+	}
+	if t.isTCP {
+		t.dispatcher.delConn(t.email, t.sourceIP)
+	}
+	t.dispatcher.connCount.Add(-1)
+	t.dispatcher.unregisterLink(t)
+	if interrupt {
+		common.Interrupt(t.reader)
+		common.Interrupt(t.writer)
+	}
 }
 
 // ipCounter tracks IPs for unlimited users without any lock.
@@ -147,6 +184,17 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	sourceIP = si.Source.Address.IP().String()
 	isTCP = dest.Network == net.Network_TCP
 
+	// Reject removed users even on already-open mux/persistent sessions that
+	// go through Dispatch again for a new stream without re-authenticating.
+	d.mu.RLock()
+	_, allowed := d.emailToUID[email]
+	hasAllowedMap := d.emailToUID != nil
+	d.mu.RUnlock()
+	if hasAllowedMap && !allowed {
+		nlog.Core().Debug("xray: removed user rejected", "email", email, "ip", sourceIP)
+		return "", "", false, errors.New("user not allowed: " + email)
+	}
+
 	if d.checkDeviceLimit(email, sourceIP, isTCP) {
 		nlog.Core().Debug("xray: device limit exceeded", "email", email, "ip", sourceIP)
 		return "", "", false, errors.New("device limit exceeded for " + email)
@@ -154,21 +202,96 @@ func (d *LimitDispatcher) identifyAndCheck(ctx context.Context, dest net.Destina
 	return email, sourceIP, isTCP, nil
 }
 
-// trackLink records connection lifecycle without mutating xray-core owned
-// transport primitives. This keeps mux/XUDP compatible while still allowing
-// the dispatcher to release device-limit state when the link closes.
-//
-// Fields are stored on the wrapper instead of a capturing closure so each
-// connection only pays for one small object allocation (not object + func).
+// trackLink records connection lifecycle and registers the link for user
+// removal. link.Reader remains untouched; link.Writer is wrapped only with a
+// close observer.
 func (d *LimitDispatcher) trackLink(link *transport.Link, email, sourceIP string, isTCP bool) {
 	d.connCount.Add(1)
-	link.Writer = &closeTrackingWriter{
-		Writer:     link.Writer,
+
+	tracked := &trackedLink{
 		dispatcher: d,
 		email:      email,
 		sourceIP:   sourceIP,
 		isTCP:      isTCP,
+		reader:     link.Reader,
+		writer:     link.Writer,
 	}
+	d.registerLink(tracked)
+
+	link.Writer = &closeTrackingWriter{
+		Writer:  link.Writer,
+		tracked: tracked,
+	}
+}
+
+func (d *LimitDispatcher) registerLink(tracked *trackedLink) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.links == nil {
+		d.links = make(map[string]map[*trackedLink]struct{})
+	}
+	set := d.links[tracked.email]
+	if set == nil {
+		set = make(map[*trackedLink]struct{})
+		d.links[tracked.email] = set
+	}
+	set[tracked] = struct{}{}
+}
+
+func (d *LimitDispatcher) unregisterLink(tracked *trackedLink) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	set := d.links[tracked.email]
+	if set == nil {
+		return
+	}
+	delete(set, tracked)
+	if len(set) == 0 {
+		delete(d.links, tracked.email)
+	}
+}
+
+// CloseUserConnectionsByID interrupts all active links of panel user ID uid.
+// Returns the number of links signalled.
+func (d *LimitDispatcher) CloseUserConnectionsByID(uid int) int {
+	if uid <= 0 {
+		return 0
+	}
+	return d.closeLinksForEmail(userEmail(uid))
+}
+
+// CloseUserConnectionsByUUID resolves uuid through the current emailToUID
+// mapping and interrupts all active links for that user.
+func (d *LimitDispatcher) CloseUserConnectionsByUUID(uuid string) int {
+	if uuid == "" {
+		return 0
+	}
+	d.mu.RLock()
+	uid := d.emailToUID[uuid]
+	d.mu.RUnlock()
+	if uid <= 0 {
+		return 0
+	}
+	return d.CloseUserConnectionsByID(uid)
+}
+
+func (d *LimitDispatcher) closeLinksForEmail(email string) int {
+	d.mu.Lock()
+	set := d.links[email]
+	if len(set) == 0 {
+		d.mu.Unlock()
+		return 0
+	}
+	links := make([]*trackedLink, 0, len(set))
+	for tracked := range set {
+		links = append(links, tracked)
+	}
+	d.mu.Unlock()
+
+	for _, tracked := range links {
+		tracked.interrupt()
+	}
+	return len(links)
 }
 
 // ─── features.Feature (delegated) ───────────────────────────────────────────
@@ -292,6 +415,7 @@ func (d *LimitDispatcher) restoreGlobalDevices(snapshot map[string]map[string]st
 func (d *LimitDispatcher) ResetConns() {
 	d.mu.Lock()
 	d.limitedIPs = make(map[string]map[string]int)
+	d.links = make(map[string]map[*trackedLink]struct{})
 	// Keep globalIPs: they come from the panel and are independent of local
 	// connection lifecycle. Clearing them here would briefly open a window
 	// where multi-node limits stop working after a kernel restart.
@@ -580,29 +704,15 @@ func (d *LimitDispatcher) delConn(email, sourceIP string) {
 // release device-limit state without a capturing closure.
 type closeTrackingWriter struct {
 	buf.Writer
-	dispatcher *LimitDispatcher
-	email      string
-	sourceIP   string
-	isTCP      bool
-	closed     atomic.Bool
-}
-
-func (w *closeTrackingWriter) onClose() {
-	if !w.closed.CompareAndSwap(false, true) {
-		return
-	}
-	if w.isTCP {
-		w.dispatcher.delConn(w.email, w.sourceIP)
-	}
-	w.dispatcher.connCount.Add(-1)
+	tracked *trackedLink
 }
 
 func (w *closeTrackingWriter) Close() error {
-	w.onClose()
+	w.tracked.onClose()
 	return common.Close(w.Writer)
 }
 
 func (w *closeTrackingWriter) Interrupt() {
-	w.onClose()
+	w.tracked.onClose()
 	common.Interrupt(w.Writer)
 }

@@ -302,8 +302,28 @@ func (x *Xray) CloseConnection(_ context.Context, _ string) error {
 	return nil
 }
 
-func (x *Xray) CloseUserConnections(_ context.Context, _ string) error {
-	// No-op: handled by RemoveUsers at the xray core level.
+func (x *Xray) CloseUserConnections(_ context.Context, uuid string) error {
+	if uuid == "" {
+		return nil
+	}
+	x.mu.Lock()
+	ld := x.limitDispatcher
+	uid := 0
+	for _, u := range x.users {
+		if u.UUID == uuid {
+			uid = u.ID
+			break
+		}
+	}
+	x.mu.Unlock()
+	if ld == nil {
+		return nil
+	}
+	if uid > 0 {
+		ld.CloseUserConnectionsByID(uid)
+	} else {
+		ld.CloseUserConnectionsByUUID(uuid)
+	}
 	return nil
 }
 
@@ -407,6 +427,7 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	ld := x.limitDispatcher
 	x.mu.Unlock()
 
 	ctx := context.Background()
@@ -415,6 +436,11 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
 			nlog.Core().Debug("xray: RemoveUser before UUID replace skipped", "user", u.ID, "error", err)
+		}
+	}
+	if ld != nil {
+		for _, u := range toReplaceOld {
+			ld.CloseUserConnectionsByID(u.ID)
 		}
 	}
 	added := 0
@@ -442,8 +468,9 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	return added, nil
 }
 
-// RemoveUsers removes users from the running kernel via xray's UserManager API.
-// Truly hitless for supported protocols — remaining connections unaffected.
+// RemoveUsers removes users from the running kernel via xray's UserManager API
+// and interrupts their active links so removed users cannot keep using
+// already-established connections.
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	x.mu.Lock()
 	if x.instance == nil {
@@ -455,10 +482,12 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		removeSet[u.ID] = struct{}{}
 	}
 	var kept []model.UserSpec
+	var removedUsers []model.UserSpec
 	removed := 0
 	for _, u := range x.users {
 		if _, rm := removeSet[u.ID]; rm {
 			removed++
+			removedUsers = append(removedUsers, u)
 		} else {
 			kept = append(kept, u)
 		}
@@ -485,6 +514,7 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		}
 		return removed, nil
 	}
+	ld := x.limitDispatcher
 	x.mu.Unlock()
 
 	ctx := context.Background()
@@ -502,6 +532,13 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	x.users = kept
 	x.mu.Unlock()
 	x.updateDispatcherLimits(kept)
+	// Interrupt active links of removed users after the admission map has been
+	// refreshed so mux/persistent sessions cannot open new streams either.
+	if ld != nil {
+		for _, u := range removedUsers {
+			ld.CloseUserConnectionsByID(u.ID)
+		}
+	}
 	x.updateBandwidthLimits(kept)
 
 	nlog.Core().Info("xray: users removed via UserManager", "removed", actualRemoved, "total", len(kept))
@@ -550,6 +587,7 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 
 	proto := x.protocol
 	nc := x.nodeConfig
+	ld := x.limitDispatcher
 	x.mu.Unlock()
 
 	ctx := context.Background()
@@ -559,6 +597,11 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		email := userEmail(u.ID)
 		if err := um.RemoveUser(ctx, email); err != nil {
 			nlog.Core().Debug("xray: RemoveUser skipped in UpdateUsers", "user", u.ID, "error", err)
+		}
+	}
+	if ld != nil {
+		for _, u := range toRemove {
+			ld.CloseUserConnectionsByID(u.ID)
 		}
 	}
 	for _, u := range toAdd {

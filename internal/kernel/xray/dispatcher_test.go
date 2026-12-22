@@ -1,11 +1,15 @@
 package xray
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
 	"github.com/fearless743/fboard-node/internal/model"
 	"github.com/fearless743/fboard-node/internal/xraycore/common/buf"
+	cnet "github.com/fearless743/fboard-node/internal/xraycore/common/net"
+	"github.com/fearless743/fboard-node/internal/xraycore/common/protocol"
+	"github.com/fearless743/fboard-node/internal/xraycore/common/session"
 	"github.com/fearless743/fboard-node/internal/xraycore/transport"
 )
 
@@ -117,9 +121,9 @@ func TestHardDeviceLimit(t *testing.T) {
 		want  int
 	}{
 		{0, 0},
-		{1, 2},  // ceil(1.3)=2
-		{2, 3},  // ceil(2.6)=3
-		{3, 4},  // ceil(3.9)=4
+		{1, 2}, // ceil(1.3)=2
+		{2, 3}, // ceil(2.6)=3
+		{3, 4}, // ceil(3.9)=4
 		{10, 13},
 	}
 	for _, tc := range cases {
@@ -279,7 +283,6 @@ func TestLimitDispatcher_UnlimitedUserFastPath(t *testing.T) {
 	}
 }
 
-
 func TestLimitDispatcher_TrackLinkPreservesReader(t *testing.T) {
 	ld := newTestDispatcher()
 	email := userEmail(1)
@@ -333,5 +336,71 @@ func TestLimitDispatcher_CloseTrackingWriterReleasesConn(t *testing.T) {
 	// Writer close must release the 1.1.1.1 slot so a new IP fits under hard cap.
 	if ld.checkDeviceLimit(email, "3.3.3.3", true) {
 		t.Fatal("device slot should be released after writer close")
+	}
+}
+
+type interruptibleTestReader struct {
+	interrupted atomic.Bool
+}
+
+func (r *interruptibleTestReader) ReadMultiBuffer() (buf.MultiBuffer, error) { return nil, nil }
+func (r *interruptibleTestReader) Interrupt()                                { r.interrupted.Store(true) }
+
+type interruptibleTestWriter struct {
+	interrupted atomic.Bool
+}
+
+func (w *interruptibleTestWriter) WriteMultiBuffer(buf.MultiBuffer) error { return nil }
+func (w *interruptibleTestWriter) Interrupt()                             { w.interrupted.Store(true) }
+
+func TestLimitDispatcher_CloseUserConnectionsInterruptsActiveLinks(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(7)
+	ld.UpdateLimits(map[string]int{email: 7, "uuid-7": 7}, nil, nil)
+
+	reader := &interruptibleTestReader{}
+	writer := &interruptibleTestWriter{}
+	link := &transport.Link{Reader: reader, Writer: writer}
+	ld.trackLink(link, email, "1.1.1.1", true)
+
+	if got := ld.connCount.Load(); got != 1 {
+		t.Fatalf("connCount = %d, want 1", got)
+	}
+	if got := ld.CloseUserConnectionsByID(7); got != 1 {
+		t.Fatalf("CloseUserConnectionsByID closed %d links, want 1", got)
+	}
+	if !reader.interrupted.Load() || !writer.interrupted.Load() {
+		t.Fatal("expected both reader and writer to be interrupted")
+	}
+	if got := ld.connCount.Load(); got != 0 {
+		t.Fatalf("connCount = %d after close, want 0", got)
+	}
+
+	ld.mu.RLock()
+	remaining := len(ld.links[email])
+	ld.mu.RUnlock()
+	if remaining != 0 {
+		t.Fatalf("tracked links remaining = %d, want 0", remaining)
+	}
+}
+
+func TestLimitDispatcher_RejectsRemovedUserOnExistingSession(t *testing.T) {
+	ld := newTestDispatcher()
+	email := userEmail(8)
+	ld.UpdateLimits(map[string]int{email: 8, "uuid-8": 8}, nil, nil)
+
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{
+		Source: cnet.TCPDestination(cnet.ParseAddress("1.1.1.1"), 12345),
+		User:   &protocol.MemoryUser{Email: email},
+	})
+	dest := cnet.TCPDestination(cnet.ParseAddress("8.8.8.8"), 443)
+
+	if _, _, _, err := ld.identifyAndCheck(ctx, dest); err != nil {
+		t.Fatalf("active user should be allowed: %v", err)
+	}
+
+	ld.UpdateLimits(map[string]int{}, nil, nil)
+	if _, _, _, err := ld.identifyAndCheck(ctx, dest); err == nil {
+		t.Fatal("removed user should be rejected even with an existing session context")
 	}
 }
