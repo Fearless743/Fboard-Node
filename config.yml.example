@@ -24,14 +24,13 @@ machine:
 #   # TCP Fast Open on TCP inbounds (default auto: only if the kernel supports server-side TFO).
 #   # Saves one RTT on the handshake for clients that support it. Use "off" to disable.
 #   # tcp_fast_open: auto
-#   # Full-restart memory behavior (config/TLS/port changes):
-#   #   auto    - overlap old/new instances only when memory headroom is sufficient
-#   #   overlap - always start new before closing old (hitless, 2x peak RSS)
-#   #   serial  - always close old before starting new (no overlap, brief gap)
-#   # reload_mode: auto
-#   # How long the old instance keeps draining connections after a full reload.
-#   # Go duration; "0s" closes immediately. Default 30s.
-#   # reload_drain_timeout: 30s
+#   # 全自动内存保护已内置启用，无需手动配置：
+#   #   reload_mode 默认 auto（内存不足时自动先关旧实例，再启动新实例，
+#   #                     内存充足时才允许新旧实例短暂并存）
+#   #   reload_drain_timeout 默认 30s（旧实例连接最长 drain 时间）
+#   # 以下字段仅用于覆盖内置默认值，一般不需要取消注释：
+#   # reload_mode: auto            # auto | overlap | serial
+#   # reload_drain_timeout: 30s    # Go duration；0s 表示立即关闭旧实例
 # runtime:
 #   # Default GOGC is 50 (more aggressive than Go's 100) for lower RSS under churn.
 #   # gogc: 50

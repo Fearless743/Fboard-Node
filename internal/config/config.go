@@ -168,6 +168,11 @@ const (
 	ReloadModeAuto    = "auto"
 	ReloadModeOverlap = "overlap"
 	ReloadModeSerial  = "serial"
+
+	// DefaultReloadMode and DefaultReloadDrainTimeoutRaw are applied
+	// automatically on load; users do not need to add them to config.yml.
+	DefaultReloadMode            = ReloadModeAuto
+	DefaultReloadDrainTimeoutRaw = "30s"
 )
 
 // NormalizeReloadMode validates and normalizes kernel.reload_mode.
@@ -706,10 +711,10 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 		c.Kernel.BufferSize = 16
 	}
 	if c.Kernel.ReloadMode == "" {
-		c.Kernel.ReloadMode = ReloadModeAuto
+		c.Kernel.ReloadMode = DefaultReloadMode
 	}
 	if c.Kernel.ReloadDrainTimeout == "" {
-		c.Kernel.ReloadDrainTimeout = "30s"
+		c.Kernel.ReloadDrainTimeout = DefaultReloadDrainTimeoutRaw
 	}
 }
 
