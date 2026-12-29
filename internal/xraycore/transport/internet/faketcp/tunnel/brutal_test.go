@@ -449,6 +449,36 @@ func TestAutoFECParityPruningAndHysteresis(t *testing.T) {
 	}
 }
 
+// pinPacerFEC freezes autonomous FEC transitions on every host of pacer at pct
+// (or clears the pin when pct < 0). Tests use it to exercise a specific FEC tier
+// deterministically regardless of scheduler-induced transient retransmissions.
+func pinPacerFEC(t *testing.T, pacer *PacedPacketConn, pct int) {
+	t.Helper()
+	pacer.peersMu.RLock()
+	hosts := make([]*hostPacer, 0, len(pacer.hosts))
+	for _, hp := range pacer.hosts {
+		hosts = append(hosts, hp)
+	}
+	pacer.peersMu.RUnlock()
+	if len(hosts) == 0 {
+		t.Fatal("pinPacerFEC: no host pacer registered")
+	}
+	for _, hp := range hosts {
+		hp.mu.Lock()
+		hp.fecPinPct = pct
+		if pct >= 0 {
+			pacer.setActiveFECLocked(hp, pct)
+			hp.fecUpStreak = 0
+			hp.fecExtUpStreak = 0
+			hp.fecExtDownStreak = 0
+			hp.fecProbeActive = false
+			hp.fecFloorPct = 0
+			hp.fecFloorUntil = time.Time{}
+		}
+		hp.mu.Unlock()
+	}
+}
+
 func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 	// Verify that pruning parity shards down to 0 (10/0) and 1 (10/1) on the sender
 	// remains 100% compatible with standard kcp-go FEC 10/3 receiver without triggering
@@ -546,17 +576,7 @@ func TestAutoFECEndToEndKCPCompat(t *testing.T) {
 
 	// Force server's activeFECPct to 0 (zero-compute parity skip or pacer pruning while
 	// keeping FEC 10/3 framing) and transfer 256 KiB round-trip to verify lossless decoding!
-	srv.paced.peersMu.RLock()
-	if len(srv.paced.hosts) == 0 {
-		srv.paced.peersMu.RUnlock()
-		t.Fatal("expected server hostPacer to be registered after ping")
-	}
-	for _, hp := range srv.paced.hosts {
-		hp.mu.Lock()
-		srv.paced.setActiveFECLocked(hp, 0)
-		hp.mu.Unlock()
-	}
-	srv.paced.peersMu.RUnlock()
+	pinPacerFEC(t, srv.paced, 0)
 
 	payload := bytes.Repeat([]byte("AUTO-FEC-ZERO-PARITY-ROUNDTRIP-"), 8192) // ~256 KiB
 	go func() { _, _ = st.Write(payload) }()

@@ -123,6 +123,7 @@ type hostPacer struct {
 	extFEC                  atomic.Bool  // true once peer negotiated capExtFEC (unlocks K=40 tiers 4..7)
 	tailFEC                 atomic.Bool  // true once peer negotiated capTailFEC (unlocks 2ms tail-closing RS parity)
 	fecColdFastConverge     bool         // true on cold start without memory: faster clean scale-down after 3s
+	fecPinPct               int          // >=0 freezes autonomous FEC changes at this test pin (guarded by mu)
 	fecUpStreak             int
 	fecExtUpStreak          int
 	fecExtDownStreak        int
@@ -965,6 +966,9 @@ func (p *PacedPacketConn) armFECProbeLocked(hp *hostPacer, now time.Time, prevPc
 // over-driving the path (bufferless hard policer), it immediately rolls back FEC
 // and locks knownWireCapBps below the inferred port ceiling.
 func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sampleLoss float64, deliveredBps float64, curTxBps float64, isBulkWindow bool, floorBps float64, hasSessTelemetry bool) (fecChg fecChange, tuneChg autoTuneChange) {
+	if hp.fecPinPct >= 0 {
+		return fecChg, tuneChg
+	}
 	if !hp.fecPolicerCapUntil.IsZero() && !now.Before(hp.fecPolicerCapUntil) {
 		hp.fecPolicerCapUntil = time.Time{}
 		hp.fecPolicerCapPct = 0
@@ -1129,7 +1133,7 @@ func (p *PacedPacketConn) verifyFECProbeLocked(hp *hostPacer, now time.Time, sam
 }
 
 func (p *PacedPacketConn) updateAutoFECLocked(hp *hostPacer, now time.Time, sampleLoss float64, allowScaleDown bool, srttInflated bool, isBulkWindow bool) (chg fecChange) {
-	if !p.autoFEC {
+	if !p.autoFEC || hp.fecPinPct >= 0 {
 		return chg
 	}
 	cur := int(hp.activeFECPct.Load())
@@ -1474,7 +1478,7 @@ func (p *PacedPacketConn) setActiveFECLocked(hp *hostPacer, pct int) {
 }
 
 func (p *PacedPacketConn) resetIdleFECLocked(hp *hostPacer, now time.Time) (chg fecChange) {
-	if !p.autoFEC || p.fecIdleReset <= 0 || hp.lastFlowAt.IsZero() {
+	if !p.autoFEC || hp.fecPinPct >= 0 || p.fecIdleReset <= 0 || hp.lastFlowAt.IsZero() {
 		return chg
 	}
 	if now.Sub(hp.lastFlowAt) < p.fecIdleReset {
@@ -1542,6 +1546,7 @@ func (p *PacedPacketConn) newHostPacerLocked(hk string, now time.Time) *hostPace
 		lastRefill:         now,
 		winStart:           now,
 		winStartFECPct:     p.maxFECPct,
+		fecPinPct:          -1,
 		appliedWnd:         initAppliedWnd,
 		appliedRcvWnd:      p.baseRcvWnd,
 		appliedInterval:    p.baseInterval,
@@ -1913,6 +1918,12 @@ func (p *PacedPacketConn) SetHostInitialFECPct(addr net.Addr, pct int, fromMemor
 	}
 	if pct > maxPct {
 		pct = maxPct
+	}
+	if hp.fecPinPct >= 0 {
+		pct = hp.fecPinPct
+		if pct > maxPct {
+			pct = maxPct
+		}
 	}
 	p.setActiveFECLocked(hp, pct)
 	if fromMemory {
@@ -4071,7 +4082,7 @@ func (p *PacedPacketConn) paceWaitBatch(ps *peerSession, now time.Time, totalByt
 							if hp.effectiveTargetBps <= ewmaDelivWireBps*1.25 {
 								curFEC := int(hp.activeFECPct.Load())
 								rbFEC := curFEC
-								if rbFEC > 20 {
+								if rbFEC > 20 && hp.fecPinPct < 0 {
 									rbFEC = 20
 									p.setActiveFECLocked(hp, rbFEC)
 									if fecChg.oldPct == fecChg.newPct {
@@ -5029,7 +5040,7 @@ func (p *PacedPacketConn) recordIncomingPacketForPeer(ps *peerSession, una uint3
 				ps.host.rxLossHasSample.Store(true)
 				p.updateAckDupLocked(ps.host)
 				tailP = p.tailLossPermilleLocked(ps.host)
-				if p.autoFEC && (ps.host.dynamicFEC.Load() || ps.host.extFEC.Load()) && ps.host.lastFlowNs.Load() == 0 {
+				if p.autoFEC && ps.host.fecPinPct < 0 && (ps.host.dynamicFEC.Load() || ps.host.extFEC.Load()) && ps.host.lastFlowNs.Load() == 0 {
 					maxPct := p.maxFECPctForHost(ps.host)
 					var wantAckFEC int
 					if ps.host.extFEC.Load() {

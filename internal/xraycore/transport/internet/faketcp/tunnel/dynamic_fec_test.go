@@ -280,10 +280,12 @@ kcp:
 	}
 	defer st.Close()
 
-	// Wait briefly for asynchronous ctrlOpFEC negotiation to complete.
+	// Wait briefly for asynchronous ctrlOpFEC/ctrlOpCaps negotiation to complete.
+	cliPaced := pool.slots[0].paced
+	remoteAddr := pool.slots[0].fakeConn.RemoteAddr()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if tunSrv.paced.Stats().ActiveFECPct == 0 {
+		if tunSrv.paced.Stats().ActiveFECPct == 0 && cliPaced.HostMaxFECPct(remoteAddr) == extMaxFECPct {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -293,11 +295,13 @@ kcp:
 	}
 
 	// Verify server unlocked extended K=40 95% ceiling for this client.
-	cliPaced := pool.slots[0].paced
-	remoteAddr := pool.slots[0].fakeConn.RemoteAddr()
 	if got := cliPaced.HostMaxFECPct(remoteAddr); got != extMaxFECPct {
 		t.Fatalf("client HostMaxFECPct = %d, want %d after negotiation", got, extMaxFECPct)
 	}
+
+	// Pin the server's active FEC at 0% during this probe so a transient rx-loss
+	// sample cannot autonomously bump it before the echo is emitted.
+	pinPacerFEC(t, tunSrv.paced, 0)
 
 	// Exchange a small burst at 0% FEC -> server emits 0x03f1 bypass packets and
 	// client RX instantaneously observes downPct=0% without waiting for 64 packets!
@@ -315,6 +319,7 @@ kcp:
 	}
 
 	// Now force server to Tier 2 (60%, 20/12) and inject 25% downlink packet drops!
+	pinPacerFEC(t, tunSrv.paced, -1)
 	tunSrv.paced.peersMu.RLock()
 	for _, hp := range tunSrv.paced.hosts {
 		hp.mu.Lock()
