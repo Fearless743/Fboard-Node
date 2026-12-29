@@ -84,9 +84,14 @@ type Xray struct {
 	protocol        string
 	inboundTag      string
 	lastKernelHash  string
+	lastConfigHash  string
 	cumTraffic      map[int][2]int64
 	statKeyCache    map[int][2]string // userID → {uplink, downlink} counter keys
 	speedLimitFunc  func(string) *rate.Limiter
+
+	// reloadMode / reloadDrainTimeout control full-restart memory behavior.
+	reloadMode         string
+	reloadDrainTimeout time.Duration
 
 	// running is set after a successful Start and cleared before shutdown.
 	// Atomic so IsRunning / GetConnections never block.
@@ -94,10 +99,25 @@ type Xray struct {
 }
 
 func New(cfg config.KernelConfig) *Xray {
+	mode, err := config.NormalizeReloadMode(cfg.ReloadMode)
+	if err != nil {
+		nlog.Core().Warn("xray: invalid kernel.reload_mode, using auto",
+			"value", cfg.ReloadMode, "error", err)
+		mode = config.ReloadModeAuto
+	}
+	drain, err := config.ParseReloadDrainTimeout(cfg.ReloadDrainTimeout)
+	if err != nil {
+		nlog.Core().Warn("xray: invalid kernel.reload_drain_timeout, using default",
+			"value", cfg.ReloadDrainTimeout, "error", err,
+			"default", config.DefaultReloadDrainTimeout.String())
+		drain = config.DefaultReloadDrainTimeout
+	}
 	return &Xray{
-		cfg:          cfg,
-		cumTraffic:   make(map[int][2]int64),
-		statKeyCache: make(map[int][2]string),
+		cfg:                cfg,
+		cumTraffic:         make(map[int][2]int64),
+		statKeyCache:       make(map[int][2]string),
+		reloadMode:         mode,
+		reloadDrainTimeout: drain,
 	}
 }
 
@@ -153,12 +173,50 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		return fmt.Errorf("parse xray config: %w", err)
 	}
 
+	// Snapshot the running instance before replacing it. On memory-constrained
+	// hosts ("auto" / "serial" reload mode) close the old instance first so two
+	// full xray instances never coexist and double RSS.
+	x.mu.Lock()
+	oldInst := x.instance
+	oldLDPrev := x.limitDispatcher
+	oldNC, oldUsers, oldTLS := x.nodeConfig, x.users, x.tls
+	x.mu.Unlock()
+
+	serial := false
+	if oldInst != nil {
+		overlap, reason := x.shouldOverlapReload()
+		serial = !overlap
+		if serial {
+			nlog.Core().Info("xray: serial reload — closing previous instance before start to limit peak memory",
+				"reason", reason, "users", len(users))
+			x.mu.Lock()
+			if x.instance == oldInst {
+				x.instance = nil
+				x.limitDispatcher = nil
+				x.running.Store(false)
+			}
+			x.mu.Unlock()
+			closeOldSync(oldInst, oldLDPrev)
+		}
+	}
+
+	restoreAfterSerial := func() {
+		if !serial || oldNC == nil {
+			return
+		}
+		nlog.Core().Warn("xray: start failed after serial close, restoring previous instance")
+		if rbErr := x.Start(oldNC, oldUsers, oldTLS); rbErr != nil {
+			nlog.Core().Error("xray: failed to restore previous instance after serial reload", "error", rbErr)
+		}
+	}
+
 	// ── Phase 2: Create instance (global lock for LD capture) ───────────
 	xrayCreationMu.Lock()
 	inst, err := xrayCore.New(pbConfig)
 	ld := globalLimitDispatcher.Load()
 	xrayCreationMu.Unlock()
 	if err != nil {
+		restoreAfterSerial()
 		return fmt.Errorf("create xray: %w", err)
 	}
 
@@ -176,6 +234,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
 	if err := startWithTimeout(inst, startTimeout); err != nil {
 		inst.Close()
+		restoreAfterSerial()
 		return err
 	}
 
@@ -198,6 +257,7 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	x.inboundTag = nodeConfig.Protocol + "-in"
 	x.cumTraffic = make(map[int][2]int64)
 	x.lastKernelHash = kernel.ComputeHash(nodeConfig, users)
+	x.lastConfigHash = kernel.ComputeHash(nodeConfig, nil)
 	x.running.Store(true)
 	x.mu.Unlock()
 
@@ -205,8 +265,8 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 		ld.restoreGlobalDevices(globalSnap)
 	}
 
-	// ── Phase 5: Recycle old (background, non-blocking) ─────────────────
-	closeOld(old, oldLD)
+	// ── Phase 5: Recycle old (background, bounded drain) ────────────────
+	closeOld(old, oldLD, x.reloadDrainTimeout)
 
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -219,24 +279,50 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 }
 
 // Reload updates dispatcher limits and handles configuration changes.
-// Since Xray does not support granular inbound reconstruction without an
-// instance restart for most transport/TLS settings, it triggers a full restart
-// if any kernel-affecting fields (hash mismatch) have changed.
+// If the node config and TLS material are unchanged, user changes are applied
+// through the hitless UserManager delta path instead of rebuilding the whole
+// xray instance. Otherwise (transport/TLS/port changes) it triggers a full
+// restart, which honours kernel.reload_mode for peak-memory control.
 func (x *Xray) Reload(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
 
-	newHash := kernel.ComputeHash(nodeConfig, users)
+	configHash := kernel.ComputeHash(nodeConfig, nil)
 
 	x.mu.Lock()
-	same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
-	if same {
-		x.users = users
-		x.mu.Unlock()
-		nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
-		return nil
-	}
+	hasTsubasa := x.tsubasa != nil
+	storedConfigHash := x.lastConfigHash
+	running := x.instance != nil
 	x.mu.Unlock()
+
+	if hasTsubasa {
+		// Tsubasa runtime rebuilds on user changes; keep the previous
+		// config+users hash behavior for it.
+		newHash := kernel.ComputeHash(nodeConfig, users)
+		x.mu.Lock()
+		same := x.lastKernelHash == newHash && tlsEqual(x.tls, tls)
+		if same {
+			x.users = users
+			x.mu.Unlock()
+			nlog.Core().Debug("xray: limits updated, kernel configuration unchanged")
+			return nil
+		}
+		x.mu.Unlock()
+		nlog.Core().Info("xray: configuration changed, performing full restart")
+		return x.Start(nodeConfig, users, tls)
+	}
+
+	sameConfig := running && storedConfigHash != "" && storedConfigHash == configHash && tlsEqual(x.tls, tls)
+	if sameConfig {
+		// Config unchanged: apply users/limits via hitless UserManager delta.
+		added, removed, err := x.UpdateUsers(users)
+		if err == nil {
+			nlog.Core().Debug("xray: config unchanged, users updated in place",
+				"added", added, "removed", removed)
+			return nil
+		}
+		nlog.Core().Debug("xray: in-place user update failed during reload, restarting", "error", err)
+	}
 
 	nlog.Core().Info("xray: configuration changed, performing full restart")
 	return x.Start(nodeConfig, users, tls)
@@ -989,16 +1075,15 @@ func startWithTimeout(inst *xrayCore.Instance, timeout time.Duration) error {
 // closeOld shuts down a previously running instance and its dispatcher.
 // Recycling happens in a background goroutine to prevent the main thread
 // from blocking on slow connection draining, enabling "hitless" reload.
-func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher) {
+// timeout bounds how long old connections may finish draining (0 = close now).
+func closeOld(inst *xrayCore.Instance, ld *LimitDispatcher, timeout time.Duration) {
 	if inst == nil {
 		return
 	}
 	go func() {
-		// 1. Drain connections gracefully (best effort, e.g. 5 minutes)
-		// We use a much longer timeout here than the default Stop() because
-		// it's running in background and doesn't block new user connections.
-		if ld != nil {
-			drainConns(ld, 5*time.Minute)
+		// 1. Drain connections gracefully (best effort, bounded by config).
+		if ld != nil && timeout > 0 {
+			drainConns(ld, timeout)
 		}
 		closeOldSync(inst, ld)
 	}()
@@ -1028,7 +1113,7 @@ func closeOldSync(inst *xrayCore.Instance, ld *LimitDispatcher) {
 }
 
 // drainConns waits up to timeout for the dispatcher's active connections to
-// reach zero. Used only during graceful Stop, not during hot-reload.
+// reach zero. Used during graceful Stop and bounded old-instance recycling.
 func drainConns(ld *LimitDispatcher, timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {

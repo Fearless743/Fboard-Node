@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fearless743/fboard-node/internal/config"
 	"github.com/fearless743/fboard-node/internal/model"
@@ -283,6 +284,23 @@ func TestXrayRemoveUsersRefusesToStopKernelWhenLastUserRemoved(t *testing.T) {
 	if !x.IsRunning() {
 		t.Fatal("RemoveUsers must not stop the kernel implicitly")
 	}
+}
+
+func TestCloseOldZeroTimeoutDoesNotWaitForDrain(t *testing.T) {
+	inst := new(xrayCore.Instance)
+	ld := newTestDispatcher()
+	ld.connCount.Store(1)
+
+	closeOld(inst, ld, 0)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if ld.connCount.Load() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("closeOld with zero timeout should not wait for active connections to drain")
 }
 
 func TestXrayUpdateUsersRefusesEmptySet(t *testing.T) {

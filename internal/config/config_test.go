@@ -493,6 +493,135 @@ func TestInheritFrom_AutoTLSInheritedWhenChildHasNoCertConfig(t *testing.T) {
 	}
 }
 
+func TestLoad_ReloadDefaultsAndOverrides(t *testing.T) {
+	path := writeTemp(t, `
+panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 1
+  token: "tok"
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+	if cfg.Kernel.ReloadMode != ReloadModeAuto {
+		t.Errorf("default reload_mode: got %q, want %q", cfg.Kernel.ReloadMode, ReloadModeAuto)
+	}
+	if cfg.Kernel.ReloadDrainTimeout != "30s" {
+		t.Errorf("default reload_drain_timeout: got %q, want 30s", cfg.Kernel.ReloadDrainTimeout)
+	}
+
+	path = writeTemp(t, `
+panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 1
+  token: "tok"
+kernel:
+  reload_mode: serial
+  reload_drain_timeout: 0s
+`)
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatalf("Load overrides: %v", err)
+	}
+	if cfg.Kernel.ReloadMode != ReloadModeSerial {
+		t.Errorf("reload_mode: got %q, want serial", cfg.Kernel.ReloadMode)
+	}
+	if cfg.Kernel.ReloadDrainTimeout != "0s" {
+		t.Errorf("reload_drain_timeout: got %q, want 0s", cfg.Kernel.ReloadDrainTimeout)
+	}
+}
+
+func TestLoadRoot_ReloadInheritanceFromTopLevel(t *testing.T) {
+	path := writeTemp(t, `
+kernel:
+  reload_mode: overlap
+  reload_drain_timeout: 45s
+instances:
+  - panel:
+      url: "https://panel.example.com"
+    machine:
+      machine_id: 1
+      token: "tok-a"
+  - panel:
+      url: "https://panel.example.com"
+    machine:
+      machine_id: 2
+      token: "tok-b"
+    kernel:
+      reload_mode: serial
+`)
+	root, err := LoadRoot(path)
+	if err != nil {
+		t.Fatalf("LoadRoot: %v", err)
+	}
+	if got := root.Instances[0].Kernel.ReloadMode; got != ReloadModeOverlap {
+		t.Errorf("inst0 reload_mode = %q, want overlap", got)
+	}
+	if got := root.Instances[1].Kernel.ReloadMode; got != ReloadModeSerial {
+		t.Errorf("inst1 reload_mode override = %q, want serial", got)
+	}
+	if got := root.Instances[0].Kernel.ReloadDrainTimeout; got != "45s" {
+		t.Errorf("inst0 reload_drain_timeout = %q, want 45s", got)
+	}
+	if got := root.Instances[1].Kernel.ReloadDrainTimeout; got != "45s" {
+		t.Errorf("inst1 inherited reload_drain_timeout = %q, want 45s", got)
+	}
+}
+
+func TestLoad_RejectsInvalidReloadConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "invalid mode",
+			yaml: `
+panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 1
+  token: "tok"
+kernel:
+  reload_mode: parallel
+`,
+		},
+		{
+			name: "invalid timeout",
+			yaml: `
+panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 1
+  token: "tok"
+kernel:
+  reload_drain_timeout: forever
+`,
+		},
+		{
+			name: "negative timeout",
+			yaml: `
+panel:
+  url: "https://panel.example.com"
+machine:
+  machine_id: 1
+  token: "tok"
+kernel:
+  reload_drain_timeout: -5s
+`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Load(writeTemp(t, tc.yaml)); err == nil {
+				t.Fatal("expected config validation error")
+			}
+		})
+	}
+}
+
 func TestLoad_EnvMachineOverrides(t *testing.T) {
 	path := writeTemp(t, `
 panel:

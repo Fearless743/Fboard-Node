@@ -322,6 +322,80 @@ func TestXrayIntegration_LimitDispatcher(t *testing.T) {
 	t.Log("✓ xray instance uses LimitDispatcher as routing.Dispatcher")
 }
 
+func TestXrayIntegration_ReloadSameConfigReusesInstance(t *testing.T) {
+	port := freePort(t)
+	nc := &model.NodeSpec{
+		Protocol:   "shadowsocks",
+		ListenIP:   "127.0.0.1",
+		ServerPort: port,
+		Cipher:     "aes-128-gcm",
+	}
+	x := New(config.KernelConfig{LogLevel: "warn", ReloadMode: config.ReloadModeSerial})
+	if err := x.Start(nc, integrationTestUsers, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer x.Stop()
+
+	x.mu.Lock()
+	before := x.instance
+	x.mu.Unlock()
+
+	updated := append([]model.UserSpec{}, integrationTestUsers...)
+	updated = append(updated, model.UserSpec{ID: 110, UUID: "d0d1d2d3-d4d5-d6d7-d8d9-dadbdcdddedf"})
+	if err := x.Reload(nc, updated, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+
+	x.mu.Lock()
+	after := x.instance
+	userCount := len(x.users)
+	x.mu.Unlock()
+	if before != after {
+		t.Fatal("same-config Reload should reuse the running instance via UserManager")
+	}
+	if userCount != len(updated) {
+		t.Fatalf("users after Reload = %d, want %d", userCount, len(updated))
+	}
+	if err := waitListening(fmt.Sprintf("127.0.0.1:%d", port), 2*time.Second); err != nil {
+		t.Fatalf("not listening after same-config Reload: %v", err)
+	}
+}
+
+func TestXrayIntegration_ReloadConfigChangeSerialMode(t *testing.T) {
+	port1 := freePort(t)
+	port2 := freePort(t)
+	nc1 := &model.NodeSpec{
+		Protocol:   "shadowsocks",
+		ListenIP:   "127.0.0.1",
+		ServerPort: port1,
+		Cipher:     "aes-128-gcm",
+	}
+	nc2 := *nc1
+	nc2.ServerPort = port2
+
+	x := New(config.KernelConfig{LogLevel: "warn", ReloadMode: config.ReloadModeSerial})
+	if err := x.Start(nc1, integrationTestUsers, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	defer x.Stop()
+
+	x.mu.Lock()
+	before := x.instance
+	x.mu.Unlock()
+	if err := x.Reload(&nc2, integrationTestUsers, kernel.TLSCert{}); err != nil {
+		t.Fatalf("Reload() error = %v", err)
+	}
+	x.mu.Lock()
+	after := x.instance
+	x.mu.Unlock()
+	if before == after {
+		t.Fatal("config-change Reload should rebuild the instance")
+	}
+	if err := waitListening(fmt.Sprintf("127.0.0.1:%d", port2), 3*time.Second); err != nil {
+		t.Fatalf("new port not listening after serial Reload: %v", err)
+	}
+}
+
 func TestXrayIntegration_RestartSamePort(t *testing.T) {
 	port := freePort(t)
 	nc := &model.NodeSpec{

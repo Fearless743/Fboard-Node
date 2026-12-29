@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/fearless743/fboard-node/internal/nlog"
 	"golang.org/x/term"
@@ -141,6 +142,63 @@ type KernelConfig struct {
 	// customization of dns, outbounds, endpoints, route, experimental, etc.
 	// Compatible with V2bX OriginalPath format.
 	CustomConfig string `yaml:"custom_config"`
+
+	// ReloadMode controls whether a full kernel restart lets the old and new
+	// xray instances overlap in memory:
+	//   "auto"    - overlap only when memory headroom is sufficient; otherwise
+	//               close the old instance before creating the new one
+	//   "overlap" - always start the new instance first then drain the old one
+	//   "serial"  - always close the old instance before starting the new one
+	// Empty uses the default "auto".
+	ReloadMode string `yaml:"reload_mode"`
+
+	// ReloadDrainTimeout bounds how long the previous instance keeps draining
+	// active connections after a full reload before it is hard-closed.
+	// Go duration string, e.g. "30s" or "5m"; "0s" closes immediately.
+	// Empty uses the default 30s (previously hard-coded to 5m, which doubled
+	// memory for minutes on large user sets).
+	ReloadDrainTimeout string `yaml:"reload_drain_timeout"`
+}
+
+const (
+	// DefaultReloadDrainTimeout is the default grace period for active
+	// connections on the previous xray instance after a full reload.
+	DefaultReloadDrainTimeout = 30 * time.Second
+
+	ReloadModeAuto    = "auto"
+	ReloadModeOverlap = "overlap"
+	ReloadModeSerial  = "serial"
+)
+
+// NormalizeReloadMode validates and normalizes kernel.reload_mode.
+func NormalizeReloadMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", ReloadModeAuto:
+		return ReloadModeAuto, nil
+	case ReloadModeOverlap:
+		return ReloadModeOverlap, nil
+	case ReloadModeSerial:
+		return ReloadModeSerial, nil
+	default:
+		return "", fmt.Errorf("invalid kernel.reload_mode %q (supported: auto, overlap, serial)", raw)
+	}
+}
+
+// ParseReloadDrainTimeout parses kernel.reload_drain_timeout. Empty uses the
+// default; negative durations are rejected; "0s" is valid (close immediately).
+func ParseReloadDrainTimeout(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return DefaultReloadDrainTimeout, nil
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid kernel.reload_drain_timeout %q: %w", raw, err)
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("kernel.reload_drain_timeout must not be negative")
+	}
+	return d, nil
 }
 
 type CertConfig struct {
@@ -547,6 +605,12 @@ func (c *Config) inheritFrom(parent *Config) {
 	if c.Kernel.TCPFastOpen == "" {
 		c.Kernel.TCPFastOpen = parent.Kernel.TCPFastOpen
 	}
+	if c.Kernel.ReloadMode == "" {
+		c.Kernel.ReloadMode = parent.Kernel.ReloadMode
+	}
+	if c.Kernel.ReloadDrainTimeout == "" {
+		c.Kernel.ReloadDrainTimeout = parent.Kernel.ReloadDrainTimeout
+	}
 	// Cert (NOT cert_dir — derived from config_dir later)
 	if c.Cert.CertMode == "" {
 		c.Cert.CertMode = parent.Cert.CertMode
@@ -640,6 +704,12 @@ func (c *Config) setDefaultsFrom(baseDir string) {
 	}
 	if c.Kernel.BufferSize == 0 {
 		c.Kernel.BufferSize = 16
+	}
+	if c.Kernel.ReloadMode == "" {
+		c.Kernel.ReloadMode = ReloadModeAuto
+	}
+	if c.Kernel.ReloadDrainTimeout == "" {
+		c.Kernel.ReloadDrainTimeout = "30s"
 	}
 }
 
@@ -822,6 +892,12 @@ func (c *Config) validate() error {
 	}
 	if c.WS.BackoffMax > 0 && c.WS.BackoffInitial > 0 && c.WS.BackoffMax < c.WS.BackoffInitial {
 		return fmt.Errorf("ws.backoff_max must be >= ws.backoff_initial")
+	}
+	if _, err := NormalizeReloadMode(c.Kernel.ReloadMode); err != nil {
+		return err
+	}
+	if _, err := ParseReloadDrainTimeout(c.Kernel.ReloadDrainTimeout); err != nil {
+		return err
 	}
 	return nil
 }

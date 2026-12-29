@@ -406,12 +406,14 @@ type fileNodeConfig struct {
 }
 
 type fileKernelConfig struct {
-	ConfigDir    string           `yaml:"config_dir"`
-	LogLevel     string           `yaml:"log_level,omitempty"`
-	GeoDataDir   string           `yaml:"geo_data_dir,omitempty"`
-	CustomConfig string           `yaml:"custom_config,omitempty"`
-	CustomRoute  []map[string]any `yaml:"custom_route,omitempty"`
-	CustomOut    []map[string]any `yaml:"custom_outbound,omitempty"`
+	ConfigDir          string           `yaml:"config_dir"`
+	LogLevel           string           `yaml:"log_level,omitempty"`
+	GeoDataDir         string           `yaml:"geo_data_dir,omitempty"`
+	CustomConfig       string           `yaml:"custom_config,omitempty"`
+	CustomRoute        []map[string]any `yaml:"custom_route,omitempty"`
+	CustomOut          []map[string]any `yaml:"custom_outbound,omitempty"`
+	ReloadMode         string           `yaml:"reload_mode,omitempty"`
+	ReloadDrainTimeout string           `yaml:"reload_drain_timeout,omitempty"`
 }
 
 type fileLogConfig struct {
@@ -1299,8 +1301,12 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 	if p.Log.Level != "" || p.Log.Output != "" {
 		out.Log = &fileLogConfig{Level: p.Log.Level, Output: p.Log.Output}
 	}
-	if p.Kernel.LogLevel != "" {
-		out.Kernel = &fileKernelConfig{LogLevel: p.Kernel.LogLevel}
+	if p.Kernel.LogLevel != "" || p.Kernel.ReloadMode != "" || p.Kernel.ReloadDrainTimeout != "" {
+		out.Kernel = &fileKernelConfig{
+			LogLevel:           p.Kernel.LogLevel,
+			ReloadMode:         p.Kernel.ReloadMode,
+			ReloadDrainTimeout: p.Kernel.ReloadDrainTimeout,
+		}
 	}
 	if p.Node.PushInterval != 0 || p.Node.PullInterval != 0 || p.Node.TrackInterval != 0 || p.Node.DeviceReportInterval != 0 {
 		out.Node = &fileNodeConfig{
@@ -1327,12 +1333,14 @@ func writeRootConfig(path string, root *config.RootConfig) error {
 				URL: inst.Panel.URL,
 			},
 			Kernel: fileKernelConfig{
-				ConfigDir:    inst.Kernel.ConfigDir,
-				LogLevel:     inst.Kernel.LogLevel,
-				GeoDataDir:   inst.Kernel.GeoDataDir,
-				CustomConfig: inst.Kernel.CustomConfig,
-				CustomRoute:  inst.Kernel.CustomRoute,
-				CustomOut:    inst.Kernel.CustomOutbound,
+				ConfigDir:          inst.Kernel.ConfigDir,
+				LogLevel:           inst.Kernel.LogLevel,
+				GeoDataDir:         inst.Kernel.GeoDataDir,
+				CustomConfig:       inst.Kernel.CustomConfig,
+				CustomRoute:        inst.Kernel.CustomRoute,
+				CustomOut:          inst.Kernel.CustomOutbound,
+				ReloadMode:         inst.Kernel.ReloadMode,
+				ReloadDrainTimeout: inst.Kernel.ReloadDrainTimeout,
 			},
 			Log: fileLogConfig{
 				Level:  inst.Log.Level,
