@@ -166,6 +166,34 @@ type NodeConfig struct {
 	SnellObfs    string `json:"snell_obfs,omitempty"`
 	SnellV6Mode  string `json:"snell_v6_mode,omitempty"`
 
+	// Tsubasa (AFK-in-RL/tsubasa VPN/UDP tunnel; see internal/tsubasa)
+	TsubasaMode           string  `json:"tsubasa_mode,omitempty"`
+	TsubasaUpstream       string  `json:"tsubasa_upstream,omitempty"`
+	TsubasaTransport      string  `json:"tsubasa_transport,omitempty"`
+	TsubasaMTU            int     `json:"tsubasa_mtu,omitempty"`
+	TsubasaWindow         string  `json:"tsubasa_window,omitempty"`
+	TsubasaPolicy         string  `json:"tsubasa_policy,omitempty"`
+	TsubasaObfs           bool    `json:"tsubasa_obfs,omitempty"`
+	TsubasaObfsPrefix     string  `json:"tsubasa_obfs_prefix,omitempty"`
+	TsubasaLook           string  `json:"tsubasa_look,omitempty"`
+	TsubasaLookSite       string  `json:"tsubasa_look_site,omitempty"`
+	TsubasaFEC            bool    `json:"tsubasa_fec,omitempty"`
+	TsubasaFECGen         int     `json:"tsubasa_fec_gen,omitempty"`
+	TsubasaFECMin         int     `json:"tsubasa_fec_min,omitempty"`
+	TsubasaFECTarget      float64 `json:"tsubasa_fec_target,omitempty"`
+	TsubasaHARQ           bool    `json:"tsubasa_harq,omitempty"`
+	TsubasaCC             bool    `json:"tsubasa_cc,omitempty"`
+	TsubasaCCCompete      bool    `json:"tsubasa_cc_compete,omitempty"`
+	TsubasaReorder        bool    `json:"tsubasa_reorder,omitempty"`
+	TsubasaIdleSecs       int     `json:"tsubasa_idle_secs,omitempty"`
+	TsubasaWorkers        int     `json:"tsubasa_workers,omitempty"`
+	TsubasaTunName        string  `json:"tsubasa_tun_name,omitempty"`
+	TsubasaTunAddr        string  `json:"tsubasa_tun_addr,omitempty"`
+	TsubasaTunMTU         int     `json:"tsubasa_tun_mtu,omitempty"`
+	TsubasaGateway        bool    `json:"tsubasa_gateway,omitempty"`
+	TsubasaMulti          bool    `json:"tsubasa_multi,omitempty"`
+	TsubasaClientToClient bool    `json:"tsubasa_client_to_client,omitempty"`
+
 	// Multiplex
 	Multiplex *MultiplexConfig `json:"multiplex,omitempty"`
 

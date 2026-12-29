@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
@@ -35,6 +36,10 @@ func ValidateNodeSpec(n *NodeSpec, kcfg config.KernelConfig) error {
 	}
 
 	if err := validateSnell(n); err != nil {
+		return err
+	}
+
+	if err := validateTsubasa(n); err != nil {
 		return err
 	}
 
@@ -88,6 +93,107 @@ func validateSnell(n *NodeSpec) error {
 	}
 	if version := n.SnellVersion; version != 0 && version != 5 && version != 6 {
 		return fmt.Errorf("snell inbound only supports version 5 or 6, got %d", version)
+	}
+	return nil
+}
+
+func validateTsubasa(n *NodeSpec) error {
+	if !strings.EqualFold(n.Protocol, "tsubasa") {
+		return nil
+	}
+	mode := strings.ToLower(strings.TrimSpace(n.TsubasaMode))
+	if mode == "" {
+		mode = "server"
+	}
+	switch mode {
+	case "server", "tun":
+	default:
+		return fmt.Errorf("tsubasa mode must be server|tun, got %q", n.TsubasaMode)
+	}
+	upstream := strings.TrimSpace(n.TsubasaUpstream)
+	if mode == "server" && upstream == "" {
+		return fmt.Errorf("tsubasa server mode requires upstream (tsubasa_upstream)")
+	}
+	if upstream != "" {
+		if _, _, err := net.SplitHostPort(upstream); err != nil {
+			return fmt.Errorf("tsubasa upstream %q must be host:port: %w", upstream, err)
+		}
+	}
+	transport := strings.ToLower(strings.TrimSpace(n.TsubasaTransport))
+	if transport == "" {
+		transport = "udp"
+	}
+	switch transport {
+	case "udp", "faketcp", "auto":
+	default:
+		return fmt.Errorf("tsubasa transport must be udp|faketcp|auto, got %q", n.TsubasaTransport)
+	}
+	if mode == "tun" && transport == "auto" {
+		return fmt.Errorf("tsubasa transport=auto is only supported in server mode")
+	}
+	obfsPrefix := strings.ToLower(strings.TrimSpace(n.TsubasaObfsPrefix))
+	switch obfsPrefix {
+	case "", "none", "tls":
+	default:
+		return fmt.Errorf("tsubasa obfs prefix must be none|tls, got %q", n.TsubasaObfsPrefix)
+	}
+	look := strings.ToLower(strings.TrimSpace(n.TsubasaLook))
+	switch look {
+	case "", "none", "quic":
+	default:
+		return fmt.Errorf("tsubasa look must be none|quic, got %q", n.TsubasaLook)
+	}
+	if look == "quic" {
+		site := strings.TrimSpace(n.TsubasaLookSite)
+		if site == "" {
+			return fmt.Errorf("tsubasa look=quic requires look_site (host:port)")
+		}
+		if _, _, err := net.SplitHostPort(site); err != nil {
+			return fmt.Errorf("tsubasa look_site %q must be host:port: %w", site, err)
+		}
+	}
+	policy := strings.ToLower(strings.TrimSpace(n.TsubasaPolicy))
+	switch policy {
+	case "", "auto", "padup", "pad-up", "pad", "split":
+	default:
+		return fmt.Errorf("tsubasa policy must be auto|padup|split, got %q", n.TsubasaPolicy)
+	}
+	if n.TsubasaMTU != 0 && (n.TsubasaMTU < 576 || n.TsubasaMTU > 65535) {
+		return fmt.Errorf("tsubasa mtu out of range: %d", n.TsubasaMTU)
+	}
+	if n.TsubasaTunMTU != 0 && (n.TsubasaTunMTU < 576 || n.TsubasaTunMTU > 9000) {
+		return fmt.Errorf("tsubasa tun mtu out of range: %d", n.TsubasaTunMTU)
+	}
+	if n.TsubasaIdleSecs < 0 || n.TsubasaIdleSecs > 86400 {
+		return fmt.Errorf("tsubasa idle secs out of range: %d", n.TsubasaIdleSecs)
+	}
+	if n.TsubasaFECGen < 0 || n.TsubasaFECGen > 128 {
+		return fmt.Errorf("tsubasa fec gen out of range: %d", n.TsubasaFECGen)
+	}
+	if n.TsubasaFECMin < 0 || n.TsubasaFECMin > 128 {
+		return fmt.Errorf("tsubasa fec min out of range: %d", n.TsubasaFECMin)
+	}
+	if n.TsubasaFECGen > 0 && n.TsubasaFECMin > n.TsubasaFECGen {
+		return fmt.Errorf("tsubasa fec min %d exceeds fec gen %d", n.TsubasaFECMin, n.TsubasaFECGen)
+	}
+	if n.TsubasaFECTarget < 0 || n.TsubasaFECTarget >= 1 {
+		return fmt.Errorf("tsubasa fec target out of range [0,1): %v", n.TsubasaFECTarget)
+	}
+	if n.TsubasaWorkers < 0 || n.TsubasaWorkers > 64 {
+		return fmt.Errorf("tsubasa workers out of range: %d", n.TsubasaWorkers)
+	}
+	if mode == "tun" {
+		tunAddr := strings.TrimSpace(n.TsubasaTunAddr)
+		if tunAddr == "" {
+			return fmt.Errorf("tsubasa tun mode requires tun_addr (tsubasa_tun_addr)")
+		}
+		ip, _, err := net.ParseCIDR(tunAddr)
+		if err != nil || ip.To4() == nil {
+			return fmt.Errorf("tsubasa tun_addr %q must be an IPv4 CIDR", n.TsubasaTunAddr)
+		}
+		if len(n.TsubasaTunName) > 15 {
+			return fmt.Errorf("tsubasa tun_name %q exceeds 15 chars", n.TsubasaTunName)
+		}
 	}
 	return nil
 }

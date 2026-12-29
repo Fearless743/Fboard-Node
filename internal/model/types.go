@@ -87,6 +87,34 @@ type NodeSpec struct {
 	SnellObfs    string
 	SnellV6Mode  string
 
+	// Tsubasa (native TUN/UDP tunnel service, not an Xray inbound)
+	TsubasaMode           string
+	TsubasaUpstream       string
+	TsubasaTransport      string
+	TsubasaMTU            int
+	TsubasaWindow         string
+	TsubasaPolicy         string
+	TsubasaObfs           bool
+	TsubasaObfsPrefix     string
+	TsubasaLook           string
+	TsubasaLookSite       string
+	TsubasaFEC            bool
+	TsubasaFECGen         int
+	TsubasaFECMin         int
+	TsubasaFECTarget      float64
+	TsubasaHARQ           bool
+	TsubasaCC             bool
+	TsubasaCCCompete      bool
+	TsubasaReorder        bool
+	TsubasaIdleSecs       int
+	TsubasaWorkers        int
+	TsubasaTunName        string
+	TsubasaTunAddr        string
+	TsubasaTunMTU         int
+	TsubasaGateway        bool
+	TsubasaMulti          bool
+	TsubasaClientToClient bool
+
 	Multiplex           *MultiplexConfig
 	AcceptProxyProtocol bool
 }

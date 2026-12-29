@@ -14,10 +14,12 @@ Node backend for [Fboard](https://github.com/Fearless743/Fboard). Based on [Xboa
 > - 全面重命名为 fboard-node，并将 [Fearless743/Xray-core](https://github.com/Fearless743/Xray-core) 按需内置到 `internal/xraycore/`
 >
 > 感谢 cedar2025 的原始工作。
+>
+> Tsubasa 协议支持 vendored 自 [AFK-in-RL/tsubasa](https://github.com/AFK-in-RL/tsubasa)（PolyForm Noncommercial 1.0.0，见 `internal/tsubasa/LICENSE` 与 `internal/tsubasa/NOTICE`，Required Notice: Copyright 2026 AFK-in-RL）。
 
 ## 功能
 
-- 协议: VMess、VLESS、Trojan、Shadowsocks、Hysteria2、TUIC、AnyTLS、Naive、Mieru、SOCKS、HTTP、Snell（v5 服务端 / v4-v6 客户端）
+- 协议: VMess、VLESS、Trojan、Shadowsocks、Hysteria2、TUIC、AnyTLS、Naive、Mieru、SOCKS、HTTP、Snell（v5 服务端 / v4-v6 客户端）、Tsubasa（抗丢包 UDP 隧道 / VPN，Linux TUN 需 root 或 CAP_NET_ADMIN，见 [docs-tsubasa.md](docs-tsubasa.md)）
 - 传输: KCP-over-FakeTCP（实验性，Linux 节点，见 [docs-faketcp-transport.md](docs-faketcp-transport.md)）
 - 内核: xray-core（单内核，已移除 sing-box / mihomo）
 - 同步: REST 轮询为基线（节点/配置/用户/上报），WebSocket 负责增量、实时设备状态和远程操作

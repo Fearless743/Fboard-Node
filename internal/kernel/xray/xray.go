@@ -76,6 +76,7 @@ type Xray struct {
 	// lastKernelHash, and cumTraffic. Never held during slow I/O.
 	mu              sync.Mutex
 	instance        *xrayCore.Instance
+	tsubasa         *tsubasaService
 	limitDispatcher *LimitDispatcher
 	users           []model.UserSpec
 	nodeConfig      *model.NodeSpec
@@ -118,6 +119,7 @@ func (x *Xray) Protocols() []string {
 		"vmess", "vless", "trojan", "shadowsocks",
 		"hysteria", "socks", "http",
 		"tuic", "anytls", "naive", "mieru", "shadowquic", "sudoku", "trusttunnel", "masque", "snell",
+		"tsubasa",
 	}
 }
 
@@ -135,6 +137,9 @@ func (x *Xray) Protocols() []string {
 //	Phase 4 – Swap:       store new, extract old     (brief kernel lock)
 //	Phase 5 – RecycleOld: close old in background    (non-blocking)
 func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls kernel.TLSCert) error {
+	if strings.EqualFold(nodeConfig.Protocol, "tsubasa") {
+		return x.startTsubasa(nodeConfig, users, tls)
+	}
 	// ── Phase 1: Build config (no shared state) ─────────────────────────
 	x.ensureGeoData(nodeConfig)
 
@@ -155,6 +160,17 @@ func (x *Xray) Start(nodeConfig *model.NodeSpec, users []model.UserSpec, tls ker
 	xrayCreationMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("create xray: %w", err)
+	}
+
+	// Cross-protocol switch: stop a running tsubasa service before the new
+	// xray instance binds, so the same port is free. Built after Phase 1/2 so
+	// a config/creation error leaves the old tsubasa service untouched.
+	x.mu.Lock()
+	prevTsubasa := x.tsubasa
+	x.tsubasa = nil
+	x.mu.Unlock()
+	if prevTsubasa != nil {
+		prevTsubasa.stop()
 	}
 
 	// ── Phase 3: Start new (no lock, potentially slow) ──────────────────
@@ -233,10 +249,15 @@ func (x *Xray) Stop() {
 	x.mu.Lock()
 	inst := x.instance
 	ld := x.limitDispatcher
+	ts := x.tsubasa
 	x.instance = nil
 	x.limitDispatcher = nil
+	x.tsubasa = nil
 	x.mu.Unlock()
 
+	if ts != nil {
+		ts.stop()
+	}
 	if ld != nil {
 		drainConns(ld, drainTimeout)
 	}
@@ -264,8 +285,13 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	}
 
 	x.mu.Lock()
+	ts := x.tsubasa
 	ld := x.limitDispatcher
 	x.mu.Unlock()
+	if ts != nil {
+		traffic, aliveIPs, connCount = ts.snapshot()
+		return traffic, aliveIPs, connCount, nil
+	}
 
 	// No active connections means no stats counter can advance and no alive
 	// IP can exist. Skip both the expensive counter reads (GetCounter/Set(0))
@@ -379,6 +405,35 @@ func (x *Xray) ClearGlobalDevices() {
 // dispatcher limits — even when no brand-new users need to be added.
 func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 	x.mu.Lock()
+	if x.tsubasa != nil {
+		userMap := make(map[int]model.UserSpec, len(x.users))
+		for _, u := range x.users {
+			userMap[u.ID] = u
+		}
+		toAdd := 0
+		for _, u := range users {
+			old, exists := userMap[u.ID]
+			if !exists || old.UUID != u.UUID {
+				toAdd++
+			}
+			userMap[u.ID] = u
+		}
+		merged := make([]model.UserSpec, 0, len(userMap))
+		for _, u := range userMap {
+			merged = append(merged, u)
+		}
+		if toAdd == 0 {
+			x.users = merged
+			x.mu.Unlock()
+			return 0, nil
+		}
+		nc, t := x.nodeConfig, x.tls
+		x.mu.Unlock()
+		if err := x.Start(nc, merged, t); err != nil {
+			return 0, err
+		}
+		return toAdd, nil
+	}
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, fmt.Errorf("not running")
@@ -476,6 +531,35 @@ func (x *Xray) AddUsers(users []model.UserSpec) (int, error) {
 // already-established connections.
 func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 	x.mu.Lock()
+	if x.tsubasa != nil {
+		removeSet := make(map[int]struct{}, len(users))
+		for _, u := range users {
+			removeSet[u.ID] = struct{}{}
+		}
+		var kept []model.UserSpec
+		removed := 0
+		for _, u := range x.users {
+			if _, rm := removeSet[u.ID]; rm {
+				removed++
+			} else {
+				kept = append(kept, u)
+			}
+		}
+		if removed == 0 {
+			x.mu.Unlock()
+			return 0, nil
+		}
+		if len(kept) == 0 {
+			x.mu.Unlock()
+			return 0, fmt.Errorf("refusing to remove all users via RemoveUsers; caller must stop explicitly")
+		}
+		nc, t := x.nodeConfig, x.tls
+		x.mu.Unlock()
+		if err := x.Start(nc, kept, t); err != nil {
+			return 0, err
+		}
+		return removed, nil
+	}
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, fmt.Errorf("not running")
@@ -553,6 +637,25 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 // UserManager for hitless add/remove where supported.
 func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err error) {
 	x.mu.Lock()
+	if x.tsubasa != nil {
+		if len(users) == 0 {
+			x.mu.Unlock()
+			return 0, 0, fmt.Errorf("refusing to apply empty user set via UpdateUsers; caller must stop explicitly")
+		}
+		toAdd, toRemove := kernel.UserDiff(x.users, users)
+		added, removed = len(toAdd), len(toRemove)
+		if added == 0 && removed == 0 {
+			x.users = append([]model.UserSpec(nil), users...)
+			x.mu.Unlock()
+			return 0, 0, nil
+		}
+		nc, t := x.nodeConfig, x.tls
+		x.mu.Unlock()
+		if err = x.Start(nc, users, t); err != nil {
+			return 0, 0, err
+		}
+		return added, removed, nil
+	}
 	if x.instance == nil {
 		x.mu.Unlock()
 		return 0, 0, fmt.Errorf("not running")

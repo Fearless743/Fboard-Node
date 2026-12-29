@@ -299,7 +299,7 @@ func buildConfig(kcfg config.KernelConfig, nc *model.NodeSpec, users []model.Use
 	} else {
 		nlog.Core().Warn("xray: unsupported protocol, no inbound configured",
 			"protocol", nc.Protocol,
-			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http, tuic, anytls, naive, mieru, shadowquic, sudoku, trusttunnel, masque")
+			"supported", "vmess, vless, trojan, shadowsocks, hysteria, socks, http, tuic, anytls, naive, mieru, shadowquic, sudoku, trusttunnel, masque, snell, tsubasa")
 	}
 
 	// Merge panel routes and static config routes
@@ -596,6 +596,10 @@ func buildInbound(nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert)
 		return buildMasque(base, nc, users, tc)
 	case "snell":
 		return buildSnell(base, nc, users)
+	case "tsubasa":
+		// tsubasa is a native TUN/UDP tunnel service, not an Xray inbound
+		// (see tsubasa.go). Return nil so buildConfig leaves inbounds empty.
+		return nil
 	default:
 		return nil
 	}
