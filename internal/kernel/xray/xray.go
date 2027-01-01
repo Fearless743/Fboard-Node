@@ -390,9 +390,15 @@ func (x *Xray) GetUserTraffic(_ context.Context) (traffic map[int][2]int64, aliv
 	// dispatch, so this has no admission-control impact).
 	if ld != nil && ld.connCount.Load() == 0 {
 		x.mu.Lock()
-		traffic = make(map[int][2]int64, len(x.cumTraffic))
-		for uid, cum := range x.cumTraffic {
-			traffic[uid] = cum
+		// Only emit counters for users that are still in the active user set.
+		// Returning stale x.cumTraffic entries for removed users makes the
+		// tracker treat their old cumulative bytes as a brand-new delta every
+		// time lastSeen is purged (ghost traffic for expired/deleted users).
+		traffic = make(map[int][2]int64, len(x.users))
+		for _, u := range x.users {
+			if cum, ok := x.cumTraffic[u.ID]; ok && (cum[0] > 0 || cum[1] > 0) {
+				traffic[u.ID] = cum
+			}
 		}
 		x.mu.Unlock()
 		return traffic, nil, 0, nil
@@ -701,8 +707,13 @@ func (x *Xray) RemoveUsers(users []model.UserSpec) (int, error) {
 		actualRemoved++
 	}
 
+	removedIDs := make([]int, 0, len(removedUsers))
+	for _, u := range removedUsers {
+		removedIDs = append(removedIDs, u.ID)
+	}
 	x.mu.Lock()
 	x.users = kept
+	x.purgeUserTrafficLocked(removedIDs)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(kept)
 	// Interrupt active links of removed users after the admission map has been
@@ -807,8 +818,13 @@ func (x *Xray) UpdateUsers(users []model.UserSpec) (added, removed int, err erro
 		}
 	}
 
+	removedIDs := make([]int, 0, len(toRemove))
+	for _, u := range toRemove {
+		removedIDs = append(removedIDs, u.ID)
+	}
 	x.mu.Lock()
 	x.users = users
+	x.purgeUserTrafficLocked(removedIDs)
 	x.mu.Unlock()
 	x.updateDispatcherLimits(users)
 	x.updateBandwidthLimits(users)
@@ -1138,6 +1154,45 @@ func (x *Xray) statKeys(userID int) [2]string {
 	}
 	x.statKeyCache[userID] = keys
 	return keys
+}
+
+// purgeUserTrafficLocked removes a deleted user's traffic bookkeeping and
+// zeroes its xray stats counters. Keeping stale cumTraffic entries around
+// caused the idle fast-path to keep returning removed users, which the tracker
+// then re-reported as fresh traffic whenever its lastSeen map was purged.
+// Must be called with x.mu held.
+func (x *Xray) purgeUserTrafficLocked(userIDs []int) {
+	if len(userIDs) == 0 {
+		return
+	}
+	var mgr stats.Manager
+	if x.instance != nil {
+		if sm := x.instance.GetFeature(stats.ManagerType()); sm != nil {
+			if m, ok := sm.(stats.Manager); ok {
+				mgr = m
+			}
+		}
+	}
+	for _, uid := range userIDs {
+		if mgr != nil {
+			keys, ok := x.statKeyCache[uid]
+			if !ok {
+				email := userEmail(uid)
+				keys = [2]string{
+					"user>>>" + email + ">>>traffic>>>uplink",
+					"user>>>" + email + ">>>traffic>>>downlink",
+				}
+			}
+			if c := mgr.GetCounter(keys[0]); c != nil {
+				c.Set(0)
+			}
+			if c := mgr.GetCounter(keys[1]); c != nil {
+				c.Set(0)
+			}
+		}
+		delete(x.cumTraffic, uid)
+		delete(x.statKeyCache, uid)
+	}
 }
 
 // aggregateStats is a fallback path that reads xray's built-in stats counters
