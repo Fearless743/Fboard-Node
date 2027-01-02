@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1171,7 +1172,9 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 		LocalMAC:      [6]byte{0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee},
 	}
 
-	srvCfg, err := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nlisten_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 120\n  data_shards: 10\n  parity_shards: 3\n"))
+	// Keep enough configured bandwidth that the 4 MiB payload crosses the
+	// 4 MB/s bulk threshold even under the CI race detector.
+	srvCfg, err := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nlisten_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 1000\n  data_shards: 10\n  parity_shards: 3\n"))
 	if err != nil {
 		t.Fatalf("config.Parse server: %v", err)
 	}
@@ -1200,7 +1203,7 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 	defer mux.Close()
 	defer srvLink.Close()
 
-	cliCfg, _ := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 120\n  data_shards: 10\n  parity_shards: 3\n"))
+	cliCfg, _ := config.Parse([]byte("psk: rtt-tune-psk\nserver_addr: 203.0.113.12:443\nkcp:\n  mode: brutal\n  bandwidth_mbps: 1000\n  data_shards: 10\n  parity_shards: 3\n"))
 	pool, err := NewClientPool(func(dctx context.Context) (*faketcp.ClientConn, error) {
 		return faketcp.DialClientOnMux(dctx, mux, faketcp.ClientConfig{
 			Env: cliEnv, ServerIP: srvEnv.LocalIP, ServerPort: 443,
@@ -1223,6 +1226,37 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 	_, _ = rand.Read(payload[1:])
 	payload[0] = 0x01
 
+	// The transfer finishes as soon as ReadAll returns; a final idle auto-tune
+	// window can legitimately reset appliedInterval back to 10 after the bulk
+	// phase ends. Sample the tuned interval while the bulk transfer is active so
+	// the assertion checks tuning behavior rather than the post-transfer state.
+	var maxTunedInterval atomic.Int32
+	stopSampler := make(chan struct{})
+	var samplerWG sync.WaitGroup
+	samplerWG.Add(1)
+	go func() {
+		defer samplerWG.Done()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopSampler:
+				return
+			case <-ticker.C:
+				srv.paced.peersMu.RLock()
+				for _, shp := range srv.paced.hosts {
+					shp.mu.Lock()
+					cur := int32(shp.appliedInterval)
+					shp.mu.Unlock()
+					if cur > maxTunedInterval.Load() {
+						maxTunedInterval.Store(cur)
+					}
+				}
+				srv.paced.peersMu.RUnlock()
+			}
+		}
+	}()
+
 	go func() {
 		_, _ = st.Write(payload)
 		if cw, ok := st.(interface{ CloseWrite() error }); ok {
@@ -1230,6 +1264,8 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 		}
 	}()
 	got, err := io.ReadAll(st)
+	close(stopSampler)
+	samplerWG.Wait()
 	if err != nil {
 		t.Fatalf("ReadAll: %v", err)
 	}
@@ -1238,17 +1274,16 @@ func TestAutoTuneHighRTTWindowAndIntervalE2E(t *testing.T) {
 	}
 
 	var gotSRTT int32
-	var gotInt int
 	var gotWnd int
 	srv.paced.peersMu.RLock()
 	for _, shp := range srv.paced.hosts {
 		shp.mu.Lock()
 		gotSRTT = shp.minSRTTMs
-		gotInt = shp.appliedInterval
 		gotWnd = shp.appliedWnd
 		shp.mu.Unlock()
 	}
 	srv.paced.peersMu.RUnlock()
+	gotInt := int(maxTunedInterval.Load())
 
 	if gotSRTT < 55 {
 		t.Fatalf("expected sampled minSRTTMs >= 55ms on 70ms RTT link, got %dms", gotSRTT)
